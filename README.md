@@ -24,6 +24,16 @@ Pure Blood. No FFI. Every cryptographic primitive is implemented from its public
 | Cookies | `HttpOnly; Secure; SameSite=Lax` session cookie builder | — |
 | Audit | Structured audit event log with caller-forwarded sink line | Secrets never logged by design |
 
+## Install
+
+```bash
+blood pkg add github:0xLulzSec/blood-security@v0.1.0 --name blood_security
+```
+
+Grant the `Random` capability on the dependency edge; salts and tokens come from operating-system randomness, fail-closed.
+
+Or vendor the package and add it as a path dependency in `package.blood`.
+
 ## Quick start
 
 ```blood
