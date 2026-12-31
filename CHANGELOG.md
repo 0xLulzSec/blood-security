@@ -3,6 +3,45 @@
 All notable changes to this package are documented in this file.
 The format follows Keep a Changelog, and versions follow semantic versioning.
 
+## Unreleased
+
+- Unified crypto primitives: SHA-256, HMAC-SHA256, constant-time
+  comparison, and operating-system randomness now have the one
+  canonical implementation in `primitives.blood` (standard
+  library); the hand-rolled SHA-256/HMAC/compare and the
+  `std.rand`-based random source are removed, PBKDF2 is built on
+  the canonical HMAC. CSP overrides validate directive and value
+  (`Csp.try_set`, fail-closed), audit fields are escaped against
+  log forging, header values are validated, and negative vectors
+  (every flip/truncation of session and CSRF values, CSP/audit
+  injection, malformed encodings) are in the test suite.
+
+- PHC password encodings parse strictly: arbitrary prefixes,
+  duplicate/unknown/missing/reordered parameters, and
+  non-canonical base64 are refused; `verify_password` enforces a
+  strength floor (Argon2id OWASP parameters, scrypt n>=32768 r>=8,
+  PBKDF2-HMAC-SHA256 >=600000 iterations, >=32-byte tags) and
+  `password_needs_rehash` fails loud on any malformed encoding.
+
+- **Breaking: canonical session/CSRF primitives.** The ad-hoc
+  `session_issue`/`session_verify`/`session_rotate`, deterministic
+  `csrf_token`/`csrf_verify`, and sanitizing `session_cookie` are
+  replaced by the canonical v1 format and API documented in the
+  README (`create_session`, `verify_session`, `verify_session_keys`,
+  `rotate_session`, `csrf_token`, `verify_csrf`,
+  `verify_double_submit`, strict cookie helpers): cookie-name-bound
+  domain-separated HMAC, 32-byte minimum keys, entropy and TTL
+  bounds, strict base64url. Values minted by earlier versions do
+  not verify; users sign in again and CSRF tokens are re-issued.
+  `b64url_decode` is now strict (padding and non-canonical forms
+  refused) and `random_token` clamps to 32-64 bytes. Golden vectors
+  in the test suite pin the wire format.
+
+- Library shape for registry listing (bloodbank): removed `entry` from the
+  library manifest, declared `caps: []` (smallest true set; see manifest),
+  moved the example program to the `examples/` workspace member, and pinned
+  the toolchain in `workspace.blood`.
+
 ## [Unreleased]
 
 ## [0.3.0] - 2026-12-31

@@ -1,0 +1,10 @@
+/// Runnable example for blood_security; not part of the library.
+Package {
+    name: "blood_security_example"
+    version: "0.3.0"
+    entry: "blood_security.main"
+    caps: [.Stdio, .Random]
+    deps: [
+        Dep { name: "blood_security", source: .Path { path: ".." }, caps: [] }
+    ]
+}

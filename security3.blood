@@ -126,6 +126,19 @@ pub struct Csp {
     directives: Map<str, str>
 }
 
+// The directive allowlist, in build order. A directive outside
+// this list is refused, never stored: an unrecognised name is far
+// more likely to be an injection attempt (or a typo that would
+// silently do nothing) than a policy the caller meant to send.
+fn csp_directive_names() -> Vec<str> {
+    ["default-src", "script-src", "style-src", "img-src", "font-src",
+     "connect-src", "media-src", "object-src", "frame-src",
+     "worker-src", "manifest-src", "child-src", "base-uri",
+     "form-action", "frame-ancestors", "sandbox",
+     "upgrade-insecure-requests", "block-all-mixed-content",
+     "require-trusted-types-for", "trusted-types"]
+}
+
 pub fn Csp.strict() -> Csp {
     let d = Map.new<str, str>()
     d.insert("default-src", "'none'")
@@ -143,34 +156,50 @@ pub fn Csp.strict() -> Csp {
     Csp { directives: d }
 }
 
-// Strip characters that would let a directive or value break out
-// of its slot in the built header (semicolon starts a new
-// directive; CR/LF would split the header itself).
-fn header_safe(s: str) -> str {
-    let out = "".clone()
-    let i: u64 = 0
-    loop {
-        if i >= s.len() { break }
-        let b = s.byte(i)
-        if b == 59 || b == 13 || b == 10 { out.push(" ") }
-        else { out.push(s[i..i + 1]) }
-        i = i + 1
+// A CSP directive value safe to place in the header: a valid
+// header value (printable ASCII, no CR/LF or controls) with no
+// semicolon (starts a new directive), no comma, and no backslash
+// (escape confusion in downstream parsers). Empty is allowed for
+// flag directives such as upgrade-insecure-requests.
+pub fn valid_csp_value(value: str) -> bool {
+    if value.len() > 2048 { return false }
+    if !valid_header_value(value) { return false }
+    if value.contains(";") || value.contains(",") || value.contains("\\") {
+        return false
     }
-    out
+    true
+}
+
+pub fn valid_csp_directive(directive: str) -> bool {
+    csp_directive_names().contains(directive)
+}
+
+// Set one directive. Fails closed: an unknown directive or an
+// unsafe value changes nothing and returns false, so injected
+// text can neither add a directive nor split the header, and a
+// rejected override leaves the stricter previous value in place.
+pub fn Csp.try_set(mut c: Csp, directive: str, value: str) -> bool {
+    if !valid_csp_directive(directive) { return false }
+    if !valid_csp_value(value) { return false }
+    c.directives.insert(directive.clone(), value.clone())
+    true
 }
 
 pub fn Csp.set(mut c: Csp, directive: str, value: str) {
-    c.directives.insert(header_safe(directive), header_safe(value))
+    let _ = c.try_set(directive, value)
 }
 
 pub fn Csp.build(c: Csp) -> str {
     let parts = Vec.new<str>()
-    let order = ["default-src", "script-src", "style-src", "img-src", "font-src", "connect-src", "media-src", "object-src", "base-uri", "form-action", "frame-ancestors", "upgrade-insecure-requests"]
-    for name in order {
+    for name in csp_directive_names() {
         let v = c.directives.lookup(name)
         if v is .Some(val) {
-            if val.is_empty() { parts.push(name.clone()) }
-            else { parts.push("${name} ${val}") }
+            // Re-validate on the way out: even a directives map
+            // populated by other means cannot emit an unsafe line.
+            if valid_csp_value(val) {
+                if val.is_empty() { parts.push(name.clone()) }
+                else { parts.push("${name} ${val}") }
+            }
         }
     }
     std.text.join(parts, "; ")
@@ -193,15 +222,6 @@ pub fn security_headers() -> Map<str, str> {
     h
 }
 
-// Secure cookie attributes for session cookies. Name and value
-// are stripped of characters that could inject extra attributes
-// or split the header (`;`, CR, LF, space, `=` in the name).
-pub fn session_cookie(name: str, value: str, max_age_seconds: u64) -> str {
-    let safe_name = header_safe(name).replace(" ", "").replace("=", "")
-    let safe_value = header_safe(value).replace(" ", "")
-    "${safe_name}=${safe_value}; Path=/; Max-Age=${max_age_seconds}; HttpOnly; Secure; SameSite=Lax"
-}
-
 // ---------- audit log hook ----------
 
 pub struct AuditEvent {
@@ -220,14 +240,17 @@ pub fn AuditLog.new() -> AuditLog {
 }
 
 // Records an event and returns the formatted line for the caller
-// to forward to its sink (file, syslog, queue).
-// Secrets must never be passed as detail.
+// to forward to its sink (file, syslog, queue). Every field is
+// escaped with sanitize_log_field before storing or formatting,
+// so CR/LF, other controls, DEL, and terminal escapes in any
+// field can never forge an extra log line; kind and subject also
+// have spaces folded to underscores so a value cannot spoof the
+// following fields of the line. Secrets must never be passed as
+// detail.
 pub fn AuditLog.record(mut log: AuditLog, at_unix: u64, kind: str, subject: str, detail: str) -> str {
-    // CR/LF in any field would forge extra log lines in the
-    // caller's sink; flatten them before storing or formatting.
-    let safe_kind = kind.replace("\n", " ").replace("\r", " ")
-    let safe_subject = subject.replace("\n", " ").replace("\r", " ")
-    let safe_detail = detail.replace("\n", " ").replace("\r", " ")
+    let safe_kind = sanitize_log_field(kind).replace(" ", "_")
+    let safe_subject = sanitize_log_field(subject).replace(" ", "_")
+    let safe_detail = sanitize_log_field(detail)
     log.events.push(AuditEvent { at_unix: at_unix, kind: safe_kind.clone(), subject: safe_subject.clone(), detail: safe_detail.clone() })
     "${at_unix} ${safe_kind} ${safe_subject} ${safe_detail}"
 }

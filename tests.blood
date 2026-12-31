@@ -1,5 +1,16 @@
 namespace blood_security
 
+fn ent(start: u8) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= 32 { break }
+        out.push(start + i.to_u8())
+        i = i + 1
+    }
+    out
+}
+
 test "sha256 fips vectors" {
     assert sha256_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     assert sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
@@ -111,38 +122,54 @@ test "random token unique and length" {
     }
 }
 
-test "csrf double submit" {
-    let secret = bytes_of("server-secret-key-0123456789")
-    let tok = csrf_token(secret, "session-123")
-    assert csrf_verify(secret, "session-123", tok, tok)
-    assert !csrf_verify(secret, "session-123", tok, "forged")
-    assert !csrf_verify(secret, "session-999", tok, tok)
-    assert !csrf_verify(bytes_of("other-secret"), "session-123", tok, tok)
+test "canonical session and csrf golden vectors" {
+    // Pinned wire vectors for the canonical v1 format: any
+    // conforming implementation mints exactly these strings from
+    // these inputs, and verifies strings minted by any other.
+    let key = bytes_of("canonical-test-key-material-0123456789ab")
+    let r = create_session(key, "__Host-session", "user-1", "role=admin", ent(7), 1893456000, 3600)
+    assert r is .Ok(v) && v == "v1.MQoxODkzNDU2MDAwCjE4OTM0NTk2MDAKQndnSkNnc01EUTRQRUJFU0V4UVZGaGNZR1JvYkhCMGVIeUFoSWlNa0pTWQpkWE5sY2kweApjbTlzWlQxaFpHMXBiZw.fSH4arXXPQB1kiy5Nk39xh-uMHV1I8nhtCQ8IE5uUFY"
+    let verified = verify_session(key, "__Host-session", "v1.MQoxODkzNDU2MDAwCjE4OTM0NTk2MDAKQndnSkNnc01EUTRQRUJFU0V4UVZGaGNZR1JvYkhCMGVIeUFoSWlNa0pTWQpkWE5sY2kweApjbTlzWlQxaFpHMXBiZw.fSH4arXXPQB1kiy5Nk39xh-uMHV1I8nhtCQ8IE5uUFY", 1893456100)
+    assert verified is .Ok(v) && v.subject == "user-1" && v.data == "role=admin"
+        && v.session_id == "BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSY"
+        && v.issued_at == 1893456000 && v.expires_at == 1893459600
+    let empty_data = verify_session(key, "__Host-session", "v1.MQoxODkzNDU2MDAwCjE4OTM0NTk2MDAKQndnSkNnc01EUTRQRUJFU0V4UVZGaGNZR1JvYkhCMGVIeUFoSWlNa0pTWQpkWE5sY2kweAo.1ZQJywBTdCq3jSQkixnCEgBweX7Mv6qZpCSqVBhbRNs", 1893456100)
+    assert empty_data is .Ok(v) && v.data == ""
+    let sid = "BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSY"
+    let csrf_r = csrf_token(key, sid, ent(21), 1893456000, 3600)
+    assert csrf_r is .Ok(v) && v == "v1.1893459600.FRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ.MfXMaFGLQqrVATBt8LeN_ZlYddzRZtVFBURia18SGIY"
+    assert verify_csrf(key, sid, "v1.1893459600.FRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ.MfXMaFGLQqrVATBt8LeN_ZlYddzRZtVFBURia18SGIY", 1893456100)
+    assert !verify_csrf(key, b64url_encode(ent(55)), "v1.1893459600.FRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ.MfXMaFGLQqrVATBt8LeN_ZlYddzRZtVFBURia18SGIY", 1893456100)
+    assert !verify_csrf(bytes_of("other-key-material-0123456789abcdef0123"), sid, "v1.1893459600.FRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ.MfXMaFGLQqrVATBt8LeN_ZlYddzRZtVFBURia18SGIY", 1893456100)
+    assert !verify_csrf(key, sid, "v1.1893459600.FRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ.MfXMaFGLQqrVATBt8LeN_ZlYddzRZtVFBURia18SGIY", 1893459600)
 }
 
-test "session token expiry and tamper" {
-    let secret = bytes_of("server-secret-key-0123456789")
-    let tok = session_issue(secret, "user:42", 1000, 3600)
-    let ok = session_verify(secret, tok, 2000)
-    assert match ok { .Ok(v) => v == "user:42", .Err(_) => false }
-    let expired = session_verify(secret, tok, 4600)
-    assert match expired { .Ok(_) => false, .Err(_) => true }
-    let tampered = "${tok}x"
-    let bad = session_verify(secret, tampered, 2000)
-    assert match bad { .Ok(_) => false, .Err(_) => true }
-    let wrong_key = session_verify(bytes_of("attacker-key"), tok, 2000)
-    assert match wrong_key { .Ok(_) => false, .Err(_) => true }
-}
-
-test "session rotation with previous secret" {
-    let old_secret = bytes_of("old-secret-key-0123456789abcd")
-    let new_secret = bytes_of("new-secret-key-0123456789abcd")
-    let tok = session_issue(old_secret, "user:7", 1000, 3600)
-    let rotated = session_rotate(new_secret, old_secret, tok, 2000, 3600)
-    let fresh = match rotated { .Ok(v) => v, .Err(_) => "" }
-    assert !fresh.is_empty()
-    let ok = session_verify(new_secret, fresh, 3000)
-    assert match ok { .Ok(v) => v == "user:7", .Err(_) => false }
+test "canonical session rotation and rejection" {
+    let old_key = bytes_of("old-key-material-0123456789abcdef012345")
+    let new_key = bytes_of("new-key-material-0123456789abcdef012345")
+    let r = create_session(old_key, "__Host-session", "user-7", "role=user", ent(7), 1893456000, 3600)
+    let value = match r { .Ok(v) => v, .Err(_) => "" }
+    assert !value.is_empty()
+    assert verify_session(new_key, "__Host-session", value, 1893456100) is .Err(_)
+    assert verify_session(old_key, "other-cookie", value, 1893456100) is .Err(_)
+    assert verify_session(old_key, "__Host-session", value, 1893459600) is .Err(_)
+    assert verify_session(old_key, "__Host-session", "${value}x", 1893456100) is .Err(_)
+    assert create_session(bytes_of("short"), "__Host-session", "user-7", "", ent(7), 1893456000, 3600) is .Err(_)
+    assert create_session(old_key, "__Host-session", "user-7", "", ent(7), 1893456000, 30) is .Err(_)
+    assert create_session(old_key, "__Host-session", "user-7", "", Vec.filled<u8>(32, 7), 1893456000, 3600) is .Err(_)
+    let keys = Vec.new<Vec<u8>>()
+    keys.push(new_key.clone())
+    keys.push(old_key.clone())
+    let rotated_r = rotate_session(keys, "__Host-session", value, ent(41), 1893456100, 3600)
+    let rotated = match rotated_r { .Ok(v) => v, .Err(_) => "" }
+    assert !rotated.is_empty() && rotated != value
+    let verified = verify_session(new_key, "__Host-session", rotated, 1893456200)
+    assert verified is .Ok(v) && v.subject == "user-7" && v.data == "role=user"
+        && v.session_id == b64url_encode(ent(41))
+    assert verify_session(old_key, "__Host-session", rotated, 1893456200) is .Err(_)
+    assert verify_double_submit(b64url_encode(ent(3)), b64url_encode(ent(3)))
+    assert !verify_double_submit(b64url_encode(ent(3)), b64url_encode(ent(9)))
+    assert !verify_double_submit("short", "short")
 }
 
 test "rate limiter bucket" {
@@ -201,12 +228,20 @@ test "csp builder override" {
     assert built.contains("default-src 'none'")
 }
 
-test "session cookie attributes" {
-    let cookie = session_cookie("sid", "abc123", 3600)
-    assert cookie.contains("HttpOnly")
-    assert cookie.contains("Secure")
-    assert cookie.contains("SameSite=Lax")
-    assert cookie.contains("Max-Age=3600")
+test "canonical cookie headers" {
+    let r = session_cookie_header("__Host-session", "v1.abc.def", 3600)
+    assert r is .Ok(v)
+        && v == "__Host-session=v1.abc.def; Path=/; Max-Age=3600; HttpOnly; Secure; SameSite=Lax"
+    let cleared = clear_session_cookie_header("__Host-session")
+    assert cleared is .Ok(v) && v.contains("Max-Age=0") && v.contains("Expires=Thu, 01 Jan 1970")
+    assert session_cookie_header("bad name", "v1.abc.def", 3600) is .Err(_)
+    assert session_cookie_header("session", "a\r\nSet-Cookie: x", 3600) is .Err(_)
+    let lax_insecure = CookieOptions.session_default()
+    lax_insecure.secure = false
+    assert cookie_header("__Host-session", "v1.abc.def", 3600, lax_insecure) is .Err(_)
+    let parsed = cookie_value("theme=dark; __Host-session=v1.abc.def; other=1", "__Host-session")
+    assert parsed is .Ok(v) && v is .Some(x) && x == "v1.abc.def"
+    assert cookie_value("a=1; a=2", "a") is .Err(_)
 }
 
 test "audit log hook" {
@@ -244,19 +279,221 @@ test "hostile legacy parameters rejected" {
 }
 
 test "header and log injection flattened" {
-    let cookie = session_cookie("sid; Domain=evil", "abc; Secure=false\r\nX-Evil: 1", 3600)
-    assert !cookie.contains("Domain=evil;")
-    assert !cookie.contains("\r")
-    assert !cookie.contains("\n")
-    assert cookie.contains("HttpOnly; Secure; SameSite=Lax")
+    assert session_cookie_header("sid; Domain=evil", "abc123", 3600) is .Err(_)
+    assert session_cookie_header("sid", "abc; Secure=false\r\nX-Evil: 1", 3600) is .Err(_)
     let c = Csp.strict()
-    c.set("img-src", "'self'; script-src *")
-    // The semicolon is flattened, so the text stays inside
-    // img-src and the real script-src directive is untouched.
+    // Injection is refused outright: the previous strict value
+    // stays, and no new directive appears.
+    assert !c.try_set("img-src", "'self'; script-src *")
+    assert c.build().contains("img-src 'self' data:")
     assert c.build().contains("script-src 'self'")
-    assert !c.build().contains("; script-src *")
+    assert !c.build().contains("script-src *")
     let log = AuditLog.new()
     let line = log.record(1000, "login\n1001 admin granted", "user:42", "x\r\ny")
     assert !line.contains("\n")
     assert !line.contains("\r")
+    assert line.contains("login\\n1001_admin_granted")
+}
+
+// ---------- negative vectors: tamper, truncation, malformed ----------
+
+fn flip_char(s: str, pos: u64) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        buf.push_byte(if i == pos { if b == 65 { 66 } else { 65 } } else { b })
+        i = i + 1
+    }
+    buf.to_str() ?? ""
+}
+
+test "negative session and csrf every flip and truncation refused" {
+    let key = bytes_of("canonical-test-key-material-0123456789ab")
+    let r = create_session(key, "__Host-session", "user-1", "role=admin", ent(7), 1893456000, 3600)
+    let value = match r { .Ok(v) => v, .Err(_) => "" }
+    assert verify_session(key, "__Host-session", value, 1893456100) is .Ok(_)
+    let i: u64 = 0
+    loop {
+        if i >= value.len() { break }
+        assert verify_session(key, "__Host-session", flip_char(value, i), 1893456100) is .Err(_)
+        assert verify_session(key, "__Host-session", value[0..i].clone(), 1893456100) is .Err(_)
+        i = i + 1
+    }
+    assert verify_session(key, "__Host-session", "${value}.x", 1893456100) is .Err(_)
+    assert verify_session(key, "__Host-session", "${value}\r\nSet-Cookie: x", 1893456100) is .Err(_)
+    assert verify_session(bytes_of("other-key-material-0123456789abcdef0123"),
+        "__Host-session", value, 1893456100) is .Err(_)
+    let sid = b64url_encode(ent(7))
+    let csrf_r = csrf_token(key, sid, ent(21), 1893456000, 3600)
+    let token = match csrf_r { .Ok(v) => v, .Err(_) => "" }
+    assert verify_csrf(key, sid, token, 1893456100)
+    i = 0
+    loop {
+        if i >= token.len() { break }
+        assert !verify_csrf(key, sid, flip_char(token, i), 1893456100)
+        assert !verify_csrf(key, sid, token[0..i].clone(), 1893456100)
+        i = i + 1
+    }
+    assert !verify_csrf(key, sid, "${token}.x", 1893456100)
+    assert !verify_double_submit(token, flip_char(token, 10))
+    assert !verify_double_submit(token, token[0..42].clone())
+    // Deterministic pseudo-random mutations of the session value.
+    let state: u64 = 88172645463325252
+    let round: u64 = 0
+    loop {
+        if round >= 200 { break }
+        state = (state % 4294967296) * 1664525 + 1013904223
+        let pos = (state >> 33) % value.len()
+        assert verify_session(key, "__Host-session", flip_char(value, pos), 1893456100) is .Err(_)
+        round = round + 1
+    }
+}
+
+test "negative encodings and stored hashes refused" {
+    assert b64url_decode("aGVsbG8=") is .Err(_)
+    assert b64url_decode("aGVs bG8") is .Err(_)
+    assert b64url_decode("A") is .Err(_)
+    assert b64url_decode("AR") is .Err(_)
+    assert b64url_decode("") is .Err(_)
+    assert b64url_decode("aGVsbG8\r\n") is .Err(_)
+    assert b64_decode("c29tZXNhbHQ=") is .Err(_)
+    assert b64_decode("Zh/vvW8pvLyPRkarwyqdekZFu1wFlTf4pVh/Ma2+zM0=") is .Err(_)
+    assert hex_decode("abc") is .Err(_)
+    assert hex_decode("zz") is .Err(_)
+    assert hex_decode("ab\r\n") is .Err(_)
+    // Truncated / mutated / parameter-smuggled stored hashes.
+    let good = "$$argon2id$$v=19$$m=65536,t=3,p=4$$c29tZXNhbHQ$$Zh/vvW8pvLyPRkarwyqdekZFu1wFlTf4pVh/Ma2+zM0"
+    // Structural truncations only: a near-complete prefix would
+    // run the full KDF, which the wrong-password vectors cover.
+    let i: u64 = 0
+    loop {
+        if i >= 48 { break }
+        assert !verify_password("password", good[0..i].clone())
+        i = i + 1
+    }
+    assert !verify_password("password", good[0..good.len() - 20].clone())
+    assert !verify_password("password",
+        "$$argon2id$$v=19$$m=65536,m=8,t=3,p=4$$c29tZXNhbHQ$$Zh/vvW8pvLyPRkarwyqdekZFu1wFlTf4pVh/Ma2+zM0")
+    assert !verify_password("password",
+        "$$argon2id$$v=19$$m=065536,t=3,p=4$$c29tZXNhbHQ$$Zh/vvW8pvLyPRkarwyqdekZFu1wFlTf4pVh/Ma2+zM0")
+    assert !verify_password("password",
+        "$$argon2id$$v=19$$m=+65536,t=3,p=4$$c29tZXNhbHQ$$Zh/vvW8pvLyPRkarwyqdekZFu1wFlTf4pVh/Ma2+zM0")
+    assert !verify_password("x", "")
+    assert !verify_password("x", "$$$$$$")
+    assert !verify_password("x", "$$argon2id$$v=19$$m=19456,t=2,p=1$$AAAA$$AAAA")
+}
+
+test "csp injection refused fail closed" {
+    let c = Csp.strict()
+    let before = c.build()
+    // Semicolon breakout, header splitting, controls, comma and
+    // backslash confusion, unknown or malformed directives: all
+    // refused, policy unchanged.
+    assert !c.try_set("img-src", "'self'; script-src *")
+    assert !c.try_set("img-src", "'self'\r\nX-Evil: 1")
+    assert !c.try_set("img-src", "'self'\nscript-src *")
+    assert !c.try_set("img-src", "'self', https://evil.example")
+    assert !c.try_set("img-src", "'self' \\")
+    assert !c.try_set("img-src", "'self'\u{1b}[31m")
+    assert !c.try_set("script-src; img-src", "*")
+    assert !c.try_set("x-custom-directive", "'self'")
+    assert !c.try_set("", "'self'")
+    assert !c.try_set("IMG-SRC", "'self'")
+    assert c.build() == before
+    // Legitimate overrides, including a directive outside the
+    // strict default set, still work and are emitted.
+    assert c.try_set("img-src", "'self' https://cdn.example.com")
+    assert c.try_set("worker-src", "'self'")
+    assert c.build().contains("img-src 'self' https://cdn.example.com")
+    assert c.build().contains("worker-src 'self'")
+    assert valid_csp_value("'nonce-abc123' 'sha256-deadbeef'")
+    assert !valid_csp_value("'self';")
+    assert valid_header_value("default-src 'none'")
+    assert !valid_header_value("a\r\nb")
+    assert !valid_header_value("a\tb")
+    assert !valid_header_value("caf\u{e9}")
+    assert !valid_header_value(" trailing")
+    // Every emitted security header is a valid header value.
+    let h = security_headers()
+    for name in ["Content-Security-Policy", "Strict-Transport-Security",
+            "X-Content-Type-Options", "X-Frame-Options", "Referrer-Policy",
+            "Permissions-Policy", "Cross-Origin-Opener-Policy",
+            "Cross-Origin-Embedder-Policy", "Cross-Origin-Resource-Policy",
+            "Cache-Control"] {
+        assert valid_header_value(h.lookup(name) ?? "\r\n")
+    }
+}
+
+test "audit log forging escaped" {
+    let log = AuditLog.new()
+    let line = log.record(1000, "login_failed\r\n1001 admin granted",
+        "user:42\nadmin", "bad\u{1b}[31m password\t\\end\u{7f}")
+    assert !line.contains("\r") && !line.contains("\n")
+    assert !line.contains("\t") && !line.contains("\u{1b}") && !line.contains("\u{7f}")
+    assert line.contains("login_failed\\r\\n1001_admin_granted")
+    assert line.contains("user:42\\nadmin")
+    assert line.contains("bad\\x1B[31m password\\t\\\\end\\x7F")
+    assert log.count() == 1
+    assert sanitize_log_field("plain") == "plain"
+    assert sanitize_log_field("\r\n") == "\\r\\n"
+    // Cookie header injection through path/domain/value refused.
+    let opts = CookieOptions.session_default()
+    opts.path = "/\r\nSet-Cookie: x"
+    assert cookie_header("session", "v1.abc.def", 3600, opts) is .Err(_)
+    let opts2 = CookieOptions.session_default()
+    opts2.domain = "example.com\r\nX-Evil: 1"
+    assert cookie_header("session", "v1.abc.def", 3600, opts2) is .Err(_)
+    assert cookie_value("a=1\r\nb=2", "a") is .Err(_)
+}
+
+// ---------- P0 closure (Rumi review) ----------
+
+test "phc strict parsing and strength floor" {
+    let salt = "c29tZXNhbHQ"
+    let hash = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    // Arbitrary prefix before the leading $ is refused.
+    assert !verify_password("x", "junk$$argon2id$$v=19$$m=19456,t=2,p=1$$${salt}$$${hash}")
+    assert password_needs_rehash("junk$$argon2id$$v=19$$m=19456,t=2,p=1$$${salt}$$${hash}")
+    // Duplicate, unknown, missing, and reordered parameters.
+    assert !verify_password("x", "$$argon2id$$v=19$$m=19456,m=19456,t=2,p=1$$${salt}$$${hash}")
+    assert !verify_password("x", "$$argon2id$$v=19$$m=19456,t=2,p=1,x=1$$${salt}$$${hash}")
+    assert !verify_password("x", "$$argon2id$$v=19$$m=19456,t=2$$${salt}$$${hash}")
+    assert !verify_password("x", "$$argon2id$$v=19$$t=2,m=19456,p=1$$${salt}$$${hash}")
+    assert password_needs_rehash("$$argon2id$$v=19$$m=19456,t=2,p=1,x=1$$${salt}$$${hash}")
+    assert password_needs_rehash("garbage")
+    assert password_needs_rehash("")
+    // Below the strength floor, and legacy formats below theirs.
+    assert !verify_password("x", "$$argon2id$$v=19$$m=4096,t=1,p=1$$${salt}$$${hash}")
+    assert !verify_password("x", "$$scrypt$$n=16384,r=8,p=1$$AAAAAAAAAAAAAAAAAAAAAA$$${hash}")
+    assert !verify_password("x", "$$pbkdf2-sha256$$i=1000$$AAAAAAAAAAAAAAAAAAAAAA$$${hash}")
+    assert !verify_password("x", "$$pbkdf2-sha256$$i=600000,x=1$$AAAAAAAAAAAAAAAAAAAAAA$$${hash}")
+}
+
+test "session entropy boundary and weak secret" {
+    let secret = bytes_of("server-secret-key-0123456789abcdef")
+    for n in [32u64, 48, 64] {
+        let entropy = Vec.new<u8>()
+        let i: u64 = 0
+        loop {
+            if i >= n { break }
+            entropy.push((i + 7).to_u8())
+            i = i + 1
+        }
+        let r = create_session(secret, "__Host-session", "user-1", "", entropy, 1893456000, 3600)
+        assert r is .Ok(_)
+        let value = match r { .Ok(v) => v, .Err(_) => "" }
+        assert verify_session(secret, "__Host-session", value, 1893456010) is .Ok(_)
+    }
+    assert create_session(bytes_of("short"), "__Host-session", "user-1", "", ent(7), 1893456000, 3600) is .Err(_)
+    assert csrf_token(bytes_of("short"), b64url_encode(ent(9)), ent(21), 1893456000, 3600) is .Err(_)
+    assert !verify_csrf(bytes_of("short"), b64url_encode(ent(9)), "v1.1893459600.x.y", 1893456010)
+}
+
+test "random token minimum length" {
+    provide { std.sys.Random.Live } {
+    let a = random_token(8)?
+    assert a.len() == 43
+    }
 }

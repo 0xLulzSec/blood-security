@@ -24,12 +24,16 @@ In scope — defenses this package provides:
 - **Timing attacks** on token, signature, CSRF, and password-hash
   comparison: constant-time compare with no early exit and length
   folded into the accumulator.
-- **Token forgery and tampering**: HMAC-SHA256 signed session tokens;
-  any modification, wrong key, or expiry is rejected.
-- **Session fixation / long-lived tokens**: mandatory expiry on
-  issued tokens; secret rotation with a previous-secret grace window.
-- **CSRF**: double-submit token bound to the session id via HMAC,
-  verified in constant time on both cookie and submitted value.
+- **Token forgery and tampering**: canonical v1 session values with
+  cookie-name-bound, domain-separated HMAC-SHA256; any modification,
+  wrong key, wrong cookie name, or expiry is rejected, and the MAC
+  is checked in constant time before any payload field is trusted.
+- **Session fixation / long-lived tokens**: mandatory expiry,
+  32-byte minimum keys, bounded entropy/TTL, key rotation across up
+  to eight keys, and re-issue with a fresh session id on rotation.
+- **CSRF**: synchronizer token bound to the session id via
+  domain-separated HMAC with its own expiry, verified in constant
+  time with a plain-bool result, plus a double-submit comparison.
 - **Credential stuffing / brute force**: token-bucket rate limiter
   (deploy it per account and per IP; the package provides the
   mechanism, placement is yours).
@@ -53,10 +57,11 @@ In scope — defenses this package provides:
   dropped, and `wipe_bytes` is exposed for caller buffers.
   Caller copies, the original password string, registers, stack
   slots, and swapped pages are outside its reach.
-- **Header/log injection**: cookie name/value, CSP directive
-  and value, and audit-log fields are stripped/flattened of
-  `;`, CR, and LF so they cannot inject attributes, directives,
-  headers, or forged log lines.
+- **Header/log injection**: cookie names/values that could inject
+  attributes or split the header are refused outright; CSP
+  directive/value and audit-log fields are flattened of `;`, CR,
+  and LF so they cannot inject directives, headers, or forged log
+  lines.
 - **Auditability**: structured audit events with a caller-forwarded
   sink line; the API takes no secret material as event detail.
 

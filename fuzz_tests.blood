@@ -1,0 +1,73 @@
+namespace blood_security
+
+// Deterministic fuzz harness for the encoded-hash parser plus KDF
+// budget boundary tests. Hostile parameters must be rejected before
+// any KDF work; mutated encodings must verify as false. Fixed seed
+// corpus, fixed-seed LCG, bounded iterations.
+
+fn trust_next(state: u64) -> u64 {
+    (state * 1103515245 + 12345) % 2147483648
+}
+
+test "budget kdf hostile parameters rejected at every cap" {
+    let salt = "AAAAAAAAAAAAAAAAAAAAAA"
+    let hash = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    // Argon2id: memory, time, lanes, and memory*time each over cap.
+    assert !verify_password("x", "$$argon2id$$v=19$$m=${MAX_ARGON2_MEMORY_KIB + 1},t=2,p=1$$${salt}$$${hash}")
+    assert !verify_password("x", "$$argon2id$$v=19$$m=19456,t=${MAX_ARGON2_TIME_COST + 1},p=1$$${salt}$$${hash}")
+    assert !verify_password("x", "$$argon2id$$v=19$$m=19456,t=2,p=${MAX_ARGON2_LANES + 1}$$${salt}$$${hash}")
+    assert !verify_password("x", "$$argon2id$$v=19$$m=262144,t=5,p=1$$${salt}$$${hash}")
+    // Argon2id: absurd digit strings and zero parameters.
+    assert !verify_password("x", "$$argon2id$$v=19$$m=99999999999999999999,t=2,p=1$$${salt}$$${hash}")
+    assert !verify_password("x", "$$argon2id$$v=19$$m=0,t=0,p=0$$${salt}$$${hash}")
+    // scrypt: n, r, p, and the n*r*p product each over cap.
+    assert !verify_password("x", "$$scrypt$$n=${MAX_SCRYPT_N * 2},r=8,p=1$$${salt}$$${hash}")
+    assert !verify_password("x", "$$scrypt$$n=32768,r=${MAX_SCRYPT_R + 1},p=1$$${salt}$$${hash}")
+    assert !verify_password("x", "$$scrypt$$n=32768,r=8,p=${MAX_SCRYPT_P + 1}$$${salt}$$${hash}")
+    assert !verify_password("x", "$$scrypt$$n=1048576,r=32,p=16$$${salt}$$${hash}")
+    assert !verify_password("x", "$$scrypt$$n=32769,r=8,p=1$$${salt}$$${hash}")
+    // PBKDF2: iterations over cap, and zero.
+    assert !verify_password("x", "$$pbkdf2-sha256$$i=${MAX_PBKDF2_ITERATIONS + 1}$$${salt}$$${hash}")
+    assert !verify_password("x", "$$pbkdf2-sha256$$i=0$$${salt}$$${hash}")
+    // Encoded string over the byte budget.
+    let big = "A"
+    loop {
+        if big.len() > MAX_ENCODED_HASH_BYTES { break }
+        big = "${big}${big}"
+    }
+    assert !verify_password("x", "$$argon2id$$v=19$$m=19456,t=2,p=1$$${salt}$$${big}")
+    // Defaults sit inside every budget.
+    assert DEFAULT_ARGON2_MEMORY_KIB <= MAX_ARGON2_MEMORY_KIB
+    assert DEFAULT_ARGON2_TIME_COST <= MAX_ARGON2_TIME_COST
+    assert DEFAULT_ARGON2_LANES <= MAX_ARGON2_LANES
+    assert DEFAULT_SCRYPT_N <= MAX_SCRYPT_N
+    assert DEFAULT_PBKDF2_ITERATIONS <= MAX_PBKDF2_ITERATIONS
+}
+
+test "fuzz encoded hash parser deterministic corpus" {
+    let seeds = [
+        "$$argon2id$$v=19$$m=999999,t=99,p=99$$AAAAAAAAAAAAAAAAAAAAAA$$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "$$scrypt$$n=999999999,r=99,p=99$$AAAAAAAAAAAAAAAAAAAAAA$$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "$$pbkdf2-sha256$$i=999999999$$AAAAAAAAAAAAAAAAAAAAAA$$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "not-a-hash-at-all",
+        "$$$$$$",
+        "",
+    ]
+    let alphabet = "$=,abcpst0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_+/v"
+    let state: u64 = 31415926
+    let iter: u64 = 0
+    loop {
+        if iter >= 1500 { break }
+        state = trust_next(state)
+        let seed = seeds[state % seeds.len()]
+        if !seed.is_empty() {
+            let pos = state % seed.len()
+            state = trust_next(state)
+            let ch = alphabet[state % alphabet.len()..state % alphabet.len() + 1]
+            let mutated = "${seed[0..pos]}${ch}${seed[pos + 1..seed.len()]}"
+            assert !verify_password("correct horse battery staple", mutated)
+            let _rehash = password_needs_rehash(mutated)
+        }
+        iter = iter + 1
+    }
+}
