@@ -10,7 +10,7 @@ Pure Blood. No FFI. SHA-256, HMAC-SHA256, constant-time comparison, and operatin
 
 | Area | What you get | Standard |
 |---|---|---|
-| Password hashing | **Argon2id** `m=19456 KiB, t=2, p=1`, 16-byte OS salt, 32-byte tag, PHC encoded format with parameter upgrade detection | RFC 9106 algorithm at OWASP **minimum** parameters (not the heavier RFC 9106 recommended profiles) |
+| Password hashing | **Argon2id** `m=19456 KiB, t=2, p=1`, 16-byte OS salt, 32-byte tag, PHC encoded format with parameter upgrade detection; `argon2id_password_grade` enforces the OWASP (m, t) floor before any work (lanes locked to 1, salt 16–64 B, tag 32–64 B, password 1–1024 B; below-floor is `Err`) while raw `argon2`/`argon2id` stay primitive-grade for RFC vectors | RFC 9106 algorithm at OWASP **minimum** parameters (not the heavier RFC 9106 recommended profiles) |
 | Password hashing (legacy verify) | scrypt `n=32768, r=8, p=1` (32 MiB — **below** the OWASP scrypt equivalent `n=131072, r=8, p=1`, 128 MiB; kept for verifying and migrating existing hashes, flagged for rehash, not recommended for new hashes); PBKDF2-HMAC-SHA256, 600,000 iterations (OWASP) — both still verify, flagged for rehash | RFC 7914 / RFC 8018 |
 | Hashing / MAC | SHA-256, HMAC-SHA256, BLAKE2b (variable output, `out_len` 1..64 guarded with `Result`) | FIPS 180-4, RFC 2104, RFC 7693 |
 | Constant-time compare | All token/signature/password comparisons, via the one implementation in `primitives.blood` | Standard-library comparison |
@@ -18,8 +18,8 @@ Pure Blood. No FFI. SHA-256, HMAC-SHA256, constant-time comparison, and operatin
 | Secure random | OS randomness via the Blood `Random` service, fail-closed | No weak fallback, ever |
 | CSRF | Synchronizer token bound to session id via HMAC, own expiry, plus double-submit compare | Constant-time verify, plain-bool result |
 | Sessions | Canonical v1 signed values: cookie-name-bound HMAC, expiry, key rotation + re-issue | Golden vectors, tamper + expiry tested |
-| Rate limiting | Token bucket with injectable clock, `retry_after_ms`, and a capped `KeyedRateLimiter` (per account/IP; new keys refused when full, never evicting a victim); NaN/inf/negative/zero config refused at construction | Burst, refill, invalid-config, keyed isolation, and clock-rollback tested |
-| Login KDF work | `verify_login` runs one Argon2id-default dummy KDF for unknown/damaged/hostile stored hashes and tops up failed legacy verifications, so KDF work does not reveal account existence; `KdfLimiter` + `kdf_reservation_kib` bound concurrent KDF memory (queueing/Busy response is the caller's server) | Dummy, reservation, and limiter accounting tested |
+| Rate limiting | Token bucket with injectable clock, `retry_after_ms`, and a capped `KeyedRateLimiter` (per account/IP; at `max_keys` only fully-refilled buckets sweep — a partially refilled bucket is never evicted, so no tokens are minted — and a new key's `retry_after_ms` is the finite wait until the earliest bucket sweeps, 0 when one already can; `reset(key) -> bool` drops a key's bucket explicitly after a successful login, unknown/invalid keys return false, and callers must never reset on failure); NaN/inf/negative/zero config refused at construction | Burst, refill, invalid-config, keyed isolation, expiry sweep, reset, and clock-rollback tested |
+| Login KDF work | `verify_login` runs one Argon2id-default dummy KDF (fixed constant input, never a slice of the caller's password) for unknown/damaged/hostile stored hashes and tops up failed legacy verifications — coarse equalization only, not a timing guarantee: legacy top-up can overshoot the dummy baseline and non-default Argon2id parameters run unnormalized, so timing can still distinguish algorithm/parameter classes; `KdfLimiter` + `kdf_reservation_kib` bound concurrent KDF memory (queueing/Busy response is the caller's server) | Dummy, reservation, and limiter accounting tested |
 | Input validation | Strict email (dot-atom local part, alphabetic/punycode TLD, ASCII only) / structured URL parse (host labels, canonical IPv4/IPv6, port 1–65535, percent-encoding) with `url_host_allowed` for redirects and `url_is_public` for server-side fetches / username / password policy | Fail-closed, length caps |
 | Encodings | Strict canonical hex/base64/base64url decoders, input-capped (`*_capped` variants for a tighter bound), empty input refused | No unbounded allocation, no empty salt/tag |
 | Fetch metadata | `fetch_metadata_decision` resource-isolation check (Allow/Deny/Unknown) plus `valid_origin` exact-match allowlist, as a second CSRF layer behind token + SameSite | Unknown falls back to the token, never Allow |
@@ -61,9 +61,14 @@ Grant the `Random` capability on the dependency edge; salts and tokens come from
 namespace my_app
 
 pub fn main() needs { std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
-    // Hash a password (Argon2id, OWASP minimum parameters, PHC format)
-    let encoded = blood_security.hash_password("correct horse battery staple")?
-    let ok = blood_security.verify_password("correct horse battery staple", encoded)
+    // Hash a password (Argon2id, OWASP minimum parameters, PHC format).
+    // Empty/over-cap passwords are an Err, never a stored "".
+    let hashed = blood_security.hash_password("correct horse battery staple")?
+    if hashed is .Err(msg) { std.sys.Stdio.write_out("hash error: ${msg}\n")?; return }
+    let encoded = match hashed { .Ok(v) => v, .Err(_) => "" }
+    // Login path: verify_login (dummy work for unknown accounts).
+    // verify_password is raw verification only -- not for login.
+    let ok = blood_security.verify_login("correct horse battery staple", encoded)
     // After a successful login, upgrade stored hashes when this is true
     // (older algorithm, older version, or weaker parameters).
     let upgrade = blood_security.password_needs_rehash(encoded)
@@ -122,7 +127,11 @@ and the deterministic minting functions (`create_session`,
 
 ## Proven by tests
 
-`blood test --release` — **58 passed, 0 failed** (Blood 0.0.28):
+`blood test --release` — **67 tests declared in source**
+(65 in `tests.blood` + 2 in `fuzz_tests.blood`, Blood 0.0.28);
+no official passed count is claimed here
+(`passed_substantive`/official remains null until a public CI
+tuple on a named SHA exists):
 
 - SHA-256 against FIPS 180-4 vectors (empty, `abc`, multi-block)
 - HMAC-SHA256 against RFC 4231 test case 1
@@ -148,6 +157,7 @@ and the deterministic minting functions (`create_session`,
 - Negative vectors: every single-character flip and every proper truncation of a session value and a CSRF token refused, CSP injection (semicolon breakout, header splitting, unknown directives) refused fail-closed, audit-log forging escaped, malformed encodings and parameter-smuggled stored hashes refused
 - Differential-review closure: password length cap (empty/over-1024-byte refused, at-cap verifies), `password_needs_rehash` mirroring verify caps, `verify_login` dummy work and `KdfLimiter` accounting, session absolute-lifetime cap on rotation plus revocation denylist and degenerate key/entropy refusal, canonical CSRF session-id and double-submit tokens, cookie sibling tolerance with percent-encoded Path refusal, CSP `'none'`-combined and case-insensitive strict-source refusal, SSRF embedded-IPv4/Teredo/ORCHID literal refusal, `safe_redirect_path`/`url_origin_allowed`, username/password policy edges, audit JSON-style redaction and huge-field caps, keyed rate limiting with `retry_after_ms`
 - Long-input vectors (SHA-256 100,000 bytes, BLAKE2b 1,000 bytes, PBKDF2 two-block output), buffer wiping, hostile legacy-parameter rejection (scrypt parameter product, non-power-of-two `n`, PBKDF2 cap), and header/log injection rejection and escaping (cookie, CSP, audit)
+- W28 KDF-06/15/18/19 negatives (`w28 kdf06/15/18/19`): dummy work on a multibyte password straddling the 1024-byte cap fails closed, `argon2id_password_grade` refuses below-OWASP-floor parameters and out-of-range salt/tag/password lengths, the keyed limiter sweeps only fully-refilled buckets (partial buckets are not evictable) with a finite new-key `retry_after_ms`, and `reset` after success drops exactly that key (unknown/invalid keys return false)
 
 **Pilot numbers, not a benchmark claim.** Measured on the build machine (release binary, best-of-9 CPU time, which understates real verify cost; machine and toolchain are not pinned and no harness or raw data is committed yet — do not size production login capacity from these numbers; the machine has SHA-NI and AVX2, and Python `hashlib` uses OpenSSL with hardware acceleration). SHA-256/HMAC/PBKDF2 run through the standard library implementation in `primitives.blood`, so they are not in this table:
 
@@ -197,4 +207,5 @@ Threat model, design decisions, and responsible disclosure: [SECURITY.md](SECURI
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT (`SPDX-License-Identifier: MIT`; see [LICENSE](LICENSE) and
+[NOTICE](NOTICE)).

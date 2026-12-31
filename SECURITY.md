@@ -21,7 +21,13 @@ In scope — defenses this package provides:
 - **Offline password cracking** after a database leak: Argon2id
   (RFC 9106 algorithm) at OWASP minimum parameters (`m=19456 KiB, t=2, p=1`; not the heavier RFC 9106 recommended profiles) by
   default, per-password 16-byte OS salt, PHC-encoded parameters
-  with upgrade detection (`password_needs_rehash`). Stored scrypt
+  with upgrade detection (`password_needs_rehash`).
+  `argon2id_password_grade` enforces the OWASP (m, t) floor
+  before any work for direct password-grade derivation (lanes
+  locked to 1, salt 16–64 bytes, tag 32–64 bytes, password
+  1–1024 bytes; below-floor is an `Err`); the raw
+  `argon2`/`argon2id` primitives stay primitive-grade and are
+  not a password-storage API. Stored scrypt
   and PBKDF2-HMAC-SHA256 hashes still verify and are flagged for
   rehash to Argon2id at next login.
 - **Timing attacks** on token, signature, CSRF, and password-hash
@@ -53,9 +59,17 @@ In scope — defenses this package provides:
 - **Account enumeration / KDF denial of service**: `verify_login`
   runs one Argon2id-default dummy KDF when the account is unknown
   or the stored hash is damaged/hostile/out-of-policy, and tops up
-  failed legacy verifications, so KDF work does not reveal account
-  existence (the caller still owes a generic response and
-  existence-blind rate limiting). `KdfLimiter` with
+  failed legacy verifications. This is coarse equalization, not a
+  timing guarantee: legacy top-up runs on top of the legacy work
+  and can overshoot the dummy baseline, and a stored Argon2id hash
+  at non-default parameters runs its own work unnormalized, so
+  timing can still distinguish algorithm/parameter classes (the
+  caller still owes a generic response and existence-blind rate
+  limiting). Dummy work uses a fixed constant input, never a
+  slice of the caller's password, so over-cap and multibyte
+  passwords get the same dummy unit and nothing is truncated
+  into a match. `verify_password` runs no dummy work and must not be
+  used on a login path. `KdfLimiter` with
   `kdf_reservation_kib` bounds concurrent KDF memory; queueing and
   the Busy response belong to the caller's server. Passwords are
   capped at 1024 bytes, empty/over-cap refused before any KDF work
@@ -63,7 +77,14 @@ In scope — defenses this package provides:
 - **Credential stuffing / brute force**: token-bucket rate limiter,
   including a capped per-key limiter and `retry_after_ms` (deploy
   it per account and per IP; the package provides the mechanism,
-  placement is yours). Construction validates the
+  placement is yours). At the key cap only fully-refilled
+  buckets sweep, so rotating keys cannot lock out new keys
+  forever and eviction never mints tokens; a new key's
+  `retry_after_ms` is the finite wait until the earliest bucket
+  sweeps. `reset(key)` drops a bucket only as an explicit
+  caller action after a successful login (unknown/invalid keys
+  return false; resetting on failure would erase the throttle
+  an attacker just earned). Construction validates the
   config: NaN, infinite, negative, zero, or over-ceiling capacity
   or refill is refused, so a misparsed config cannot silently
   disable the limiter or lock it shut; a backwards clock grants

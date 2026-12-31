@@ -106,7 +106,7 @@ test "hex and b64url roundtrip" {
 
 test "password hash verify argon2id preferred" {
     provide { std.sys.Random.Live } {
-    let encoded = hash_password("correct horse battery staple")?
+    let encoded = unwrap_str(hash_password("correct horse battery staple")?)
     assert encoded.starts_with("$$argon2id$$v=19$$m=19456,t=2,p=1$$")
     assert verify_password("correct horse battery staple", encoded)
     assert !verify_password("wrong horse battery staple", encoded)
@@ -124,7 +124,7 @@ test "password hash verify argon2id preferred" {
 
 test "password hash verify scrypt legacy" {
     provide { std.sys.Random.Live } {
-    let encoded = hash_password_scrypt("correct horse battery staple")?
+    let encoded = unwrap_str(hash_password_scrypt("correct horse battery staple")?)
     assert encoded.starts_with("$$scrypt$$n=32768,r=8,p=1$$")
     assert verify_password("correct horse battery staple", encoded)
     assert !verify_password("wrong horse battery staple", encoded)
@@ -134,7 +134,7 @@ test "password hash verify scrypt legacy" {
 
 test "password hash verify pbkdf2 and rehash flag" {
     provide { std.sys.Random.Live } {
-    let encoded = hash_password_pbkdf2("correct horse battery staple")?
+    let encoded = unwrap_str(hash_password_pbkdf2("correct horse battery staple")?)
     assert encoded.starts_with("$$pbkdf2-sha256$$i=600000$$")
     assert verify_password("correct horse battery staple", encoded)
     assert !verify_password("nope nope nope nope", encoded)
@@ -1056,16 +1056,16 @@ test "diff password length cap and needs_rehash caps" {
     provide { std.sys.Random.Live } {
     // Empty / over-cap passwords are never hashed and never
     // verify; the cap is bytes, checked before any KDF work.
-    assert hash_password("")? == ""
-    assert hash_password_scrypt("")? == ""
-    assert hash_password_pbkdf2("")? == ""
-    assert hash_password(repeat_char("a", MAX_PASSWORD_BYTES + 1))? == ""
+    assert hash_password("")? is .Err(_)
+    assert hash_password_scrypt("")? is .Err(_)
+    assert hash_password_pbkdf2("")? is .Err(_)
+    assert hash_password(repeat_char("a", MAX_PASSWORD_BYTES + 1))? is .Err(_)
     assert !verify_password("", dummy_encoded_hash())
     assert !verify_password(repeat_char("a", MAX_PASSWORD_BYTES + 1),
         dummy_encoded_hash())
     // Exactly at the cap still hashes and verifies.
     let at_cap = repeat_char("a", MAX_PASSWORD_BYTES)
-    let encoded = hash_password(at_cap)?
+    let encoded = unwrap_str(hash_password(at_cap)?)
     assert verify_password(at_cap, encoded)
     assert !verify_password(repeat_char("b", MAX_PASSWORD_BYTES), encoded)
     // needs_rehash mirrors verify's caps: over-cap is not
@@ -1092,10 +1092,10 @@ test "diff verify_login dummy and kdf limiter" {
     assert !verify_login("correct horse battery staple", "garbage")
     assert !verify_login("correct horse battery staple", dummy_encoded_hash())
     assert !verify_login("", "")
-    let encoded = hash_password("correct horse battery staple")?
+    let encoded = unwrap_str(hash_password("correct horse battery staple")?)
     assert verify_login("correct horse battery staple", encoded)
     assert !verify_login("wrong horse battery staple", encoded)
-    let legacy = hash_password_pbkdf2("correct horse battery staple")?
+    let legacy = unwrap_str(hash_password_pbkdf2("correct horse battery staple")?)
     assert verify_login("correct horse battery staple", legacy)
     assert !verify_login("wrong horse battery staple", legacy)
     // Reservations: dummy for refused input, larger for larger
@@ -1103,9 +1103,11 @@ test "diff verify_login dummy and kdf limiter" {
     let dummy_reservation = kdf_reservation_kib("")
     assert dummy_reservation == kdf_reservation_kib("garbage")
     assert dummy_reservation == kdf_reservation_kib(dummy_encoded_hash())
-    assert kdf_reservation_kib("$$argon2id$$v=19$$m=65536,t=3,p=4$$AAAA$$AAAA")
+    let res_salt = b64_encode(ent(3))
+    let res_hash = b64_encode(ent(9))
+    assert kdf_reservation_kib("$$argon2id$$v=19$$m=65536,t=3,p=4$$${res_salt}$$${res_hash}")
         > dummy_reservation
-    assert kdf_reservation_kib("$$scrypt$$n=32768,r=8,p=1$$AAAA$$AAAA")
+    assert kdf_reservation_kib("$$scrypt$$n=32768,r=8,p=1$$${b64url_encode(ent(3))}$$${b64url_encode(ent(9))}")
         > dummy_reservation
     assert kdf_reservation_kib("$$argon2id$$v=19$$m=999999,t=2,p=1$$AAAA$$AAAA")
         == dummy_reservation
@@ -1282,7 +1284,10 @@ test "diff keyed rate limiter and retry after" {
     // Full: a new key is refused, existing buckets keep working.
     assert !keyed.allow("user:3", 0)
     assert keyed.key_count() == 2
-    assert keyed.retry_after_ms("user:3", 0) == 18446744073709551615
+    // Earliest sweep: capacity 1 at refill 0.001/s refills to
+    // full in 1,000,000 ms, so a new key's retry wait is that
+    // finite value, not a saturated "never".
+    assert keyed.retry_after_ms("user:3", 0) == 1000000
     assert !keyed.allow("", 0)
     assert KeyedRateLimiter.new(1.0, 1.0, 0) is .Err(_)
     assert KeyedRateLimiter.new(0.0, 1.0, 10) is .Err(_)
@@ -1322,4 +1327,135 @@ test "audit valid url localhost and kdf parameter guards" {
     assert scrypt(bytes_of("pw"), bytes_of("salt"), 0, 8, 1, 32) is .Err(_)
     assert scrypt(bytes_of("pw"), bytes_of("salt"), 32768, 0, 1, 32) is .Err(_)
     assert pbkdf2_sha256(bytes_of("pw"), bytes_of("salt"), 0, 32) is .Err(_)
+}
+
+test "w28 kdf16 blake2b data cap" {
+    assert blake2b(32, Vec.filled<u8>(1048577, 7)) is .Err(_)
+    assert blake2b_512(Vec.filled<u8>(1048577, 7)).is_empty()
+    assert unwrap_bytes(blake2b(32, Vec.filled<u8>(1048576, 7))).len() == 32
+}
+
+test "w28 kdf10 reservation validates salt and tag" {
+    let dummy = kdf_reservation_kib("")
+    let salt = b64_encode(ent(3))
+    let hash = b64_encode(ent(9))
+    // Large parameters with a damaged salt/tag are refused before
+    // KDF work by verify, so they must reserve only the dummy.
+    assert kdf_reservation_kib("$$argon2id$$v=19$$m=262144,t=1,p=1$$AAAA$$AAAA") == dummy
+    assert kdf_reservation_kib("$$argon2id$$v=19$$m=262144,t=1,p=1$$${salt}$$AAAA") == dummy
+    assert kdf_reservation_kib("$$argon2id$$v=19$$m=262144,t=1,p=1$$${salt}$$${hash}") > dummy
+    let salt_url = b64url_encode(ent(3))
+    let hash_url = b64url_encode(ent(9))
+    assert kdf_reservation_kib("$$scrypt$$n=262144,r=8,p=1$$AAAA$$AAAA") == dummy
+    assert kdf_reservation_kib("$$scrypt$$n=262144,r=8,p=1$$${salt_url}$$${hash_url}") > dummy
+}
+
+test "w28 kdf12 argon2id five owasp rows verify" {
+    // The three OWASP rows verify used to refuse (47104/1 and
+    // 19456/2 already verified); each minted hash must verify.
+    let salt = ent(3)
+    let rows_m = [12288u64, 9216, 7168]
+    let rows_t = [3u64, 4, 5]
+    let i: u64 = 0
+    loop {
+        if i >= 3 { break }
+        let dk = unwrap_bytes(argon2id(bytes_of("correct horse battery staple"), salt, rows_t[i], rows_m[i], 1, 32))
+        let encoded = "$$argon2id$$v=19$$m=${rows_m[i]},t=${rows_t[i]},p=1$$${b64_encode(salt)}$$${b64_encode(dk)}"
+        assert verify_password("correct horse battery staple", encoded)
+        i = i + 1
+    }
+    // Below the OWASP curve: refused even with the correct password.
+    let dk = unwrap_bytes(argon2id(bytes_of("correct horse battery staple"), salt, 1, 7168, 1, 32))
+    let encoded = "$$argon2id$$v=19$$m=7168,t=1,p=1$$${b64_encode(salt)}$$${b64_encode(dk)}"
+    assert !verify_password("correct horse battery staple", encoded)
+}
+
+test "w28 kdf13 needs_rehash never downgrades" {
+    let salt = b64_encode(ent(3))
+    let hash = b64_encode(ent(9))
+    assert !password_needs_rehash("$$argon2id$$v=19$$m=47104,t=1,p=1$$${salt}$$${hash}")
+    assert !password_needs_rehash("$$argon2id$$v=19$$m=12288,t=3,p=1$$${salt}$$${hash}")
+    assert !password_needs_rehash("$$argon2id$$v=19$$m=7168,t=5,p=1$$${salt}$$${hash}")
+    assert password_needs_rehash("$$argon2id$$v=19$$m=30000,t=1,p=1$$${salt}$$${hash}")
+    assert password_needs_rehash("$$argon2id$$v=19$$m=19456,t=1,p=1$$${salt}$$${hash}")
+}
+
+test "w28 kdf17 hash sentinel is err" {
+    provide { std.sys.Random.Live } {
+    // Empty / over-cap passwords are an Err the caller must
+    // handle, never an empty string that could be stored.
+    assert hash_password("")? is .Err(_)
+    assert hash_password_argon2id("")? is .Err(_)
+    assert hash_password_scrypt("")? is .Err(_)
+    assert hash_password_pbkdf2("")? is .Err(_)
+    assert hash_password(repeat_char("a", MAX_PASSWORD_BYTES + 1))? is .Err(_)
+    assert hash_password("correct horse battery staple")? is .Ok(_)
+    }
+}
+
+test "w28 kdf06 dummy multibyte straddle" {
+    // 1023 ASCII bytes + one 2-byte char straddles the 1024 cap:
+    // dummy work must fail closed, never panic on a sliced char.
+    let base = repeat_char("a", 1023)
+    let pw = "${base}é"
+    assert pw.len() == 1025
+    assert !verify_login(pw, "")
+    assert !verify_login(repeat_char("é", 600), "garbage")
+}
+
+test "w28 kdf15 argon2id password grade floor" {
+    let salt = ent(3)
+    // Below the OWASP curve, short salt, short tag, empty and
+    // over-cap passwords are all refused before any KDF work.
+    assert argon2id_password_grade(bytes_of("pw"), salt, 1, 7168, 32) is .Err(_)
+    assert argon2id_password_grade(bytes_of("pw"), bytes_of("12345678"), 2, 19456, 32) is .Err(_)
+    assert argon2id_password_grade(bytes_of("pw"), salt, 2, 19456, 16) is .Err(_)
+    assert argon2id_password_grade(Vec.new<u8>(), salt, 2, 19456, 32) is .Err(_)
+    assert argon2id_password_grade(Vec.filled<u8>(1025, 97), salt, 2, 19456, 32) is .Err(_)
+    let dk = unwrap_bytes(argon2id_password_grade(bytes_of("pw"), salt, 5, 7168, 32))
+    assert dk.len() == 32
+}
+
+test "w28 kdf18 keyed limiter expiry full bucket" {
+    let keyed = unwrap_keyed_limiter(KeyedRateLimiter.new(1.0, 1.0, 2))
+    assert keyed.allow("user:1", 0)
+    assert keyed.allow("user:2", 0)
+    assert !keyed.allow("user:3", 0)
+    // After a full refill the idle buckets are equivalent to
+    // fresh ones, so a new key is admitted instead of being
+    // locked out forever by rotated keys.
+    assert keyed.allow("user:3", 1000)
+    assert keyed.key_count() <= 2
+    // A partially refilled bucket is NOT evictable: evicting it
+    // would mint the missing tokens.
+    let partial = unwrap_keyed_limiter(KeyedRateLimiter.new(2.0, 1.0, 1))
+    assert partial.allow("user:1", 0)
+    assert partial.allow("user:1", 0)
+    assert !partial.allow("user:2", 1000)
+    // retry_after_ms for a new key at a full limiter reports the
+    // finite wait until the earliest bucket refills to full and
+    // sweeps -- never a saturated "never" for a wait allow()
+    // would honour (differential probe: all-partial, rotation,
+    // and fractional-refill variants).
+    assert partial.retry_after_ms("user:2", 0) == 2000
+    assert partial.retry_after_ms("user:2", 1000) == 1000
+    assert partial.retry_after_ms("user:2", 2000) == 0
+    assert partial.allow("user:2", 2000)
+    let frac = unwrap_keyed_limiter(KeyedRateLimiter.new(2.0, 0.5, 1))
+    assert frac.allow("user:1", 0)
+    assert frac.allow("user:1", 0)
+    assert frac.retry_after_ms("user:2", 0) == 4000
+    assert !frac.allow("user:2", 3999)
+    assert frac.allow("user:2", 4000)
+}
+
+test "w28 kdf19 keyed limiter reset after success" {
+    let keyed = unwrap_keyed_limiter(KeyedRateLimiter.new(1.0, 0.001, 2))
+    assert keyed.allow("user:1", 0)
+    assert !keyed.allow("user:1", 0)
+    assert keyed.reset("user:1")
+    assert keyed.key_count() == 0
+    assert keyed.allow("user:1", 0)
+    assert !keyed.reset("user:unknown")
+    assert !keyed.reset("")
 }

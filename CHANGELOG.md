@@ -3,7 +3,58 @@
 All notable changes to this package are documented in this file.
 The format follows Keep a Changelog, and versions follow semantic versioning.
 
-## Unreleased
+## [Unreleased]
+
+## [0.4.0] - 2027-01-01
+
+- **W28 KDF-06/15/18/19.** New
+  `argon2id_password_grade(password, salt, time_cost,
+  memory_kib, out_len)`: password-grade Argon2id with the OWASP
+  (m, t) floor enforced before any work (one of the five rows,
+  no interpolation), lanes locked to 1, salt 16–64 bytes, tag
+  32–64 bytes, password 1–1024 bytes; below-floor or
+  out-of-range parameters are an `Err`, never a weak tag. Raw
+  `argon2`/`argon2id` remain primitive-grade for RFC vectors.
+  `verify_login` dummy work now uses a fixed constant input,
+  never a slice of the caller's password, so a multibyte
+  character straddling the 1024-byte cap cannot split and dummy
+  work is identical for every password length. The capped
+  `KeyedRateLimiter` sweeps fully-refilled buckets when
+  `max_keys` is full (partially refilled buckets are never
+  evicted, so no tokens are minted) and a new key's
+  `retry_after_ms` reports the finite wait until the earliest
+  bucket sweeps (0 when one already can). New
+  `KeyedRateLimiter.reset(key) -> bool` drops a key's bucket
+  explicitly after a successful login; unknown/invalid keys
+  return false, and callers must never reset on failure.
+  67 tests declared in source (65 in `tests.blood` + 2 in
+  `fuzz_tests.blood`); no passed count is claimed here
+  (`passed_substantive`/official remains null until a public CI
+  tuple on a named SHA exists).
+
+- **Breaking (W28 KDF tickets).** Public `blake2b` data is capped
+  at 1 MiB (`MAX_BLAKE2B_DATA_BYTES`): `blake2b` returns `Err`
+  before any work above the cap and `blake2b_512` returns empty
+  (fail-closed); callers hashing more than 1 MiB must chunk or
+  use a streaming hash (Argon2 internals are unaffected).
+  `hash_password` / `hash_password_argon2id` /
+  `hash_password_scrypt` / `hash_password_pbkdf2` now return
+  `Result<str, str>`: empty/over-cap passwords and KDF failure
+  are an `Err` the caller must handle, never an empty-string
+  sentinel that could be stored silently. `kdf_reservation_kib`
+  validates Argon2id/scrypt salt and tag exactly as verify does,
+  so a damaged encoding with large claimed parameters reserves
+  only the dummy slot. Argon2id strength is one predicate over
+  the five OWASP rows, shared by verify, reservation, and
+  `password_needs_rehash`, so no accepted row (e.g. m=47104, t=1)
+  is flagged for a downgrading rehash. `verify_login` dummy work
+  is documented as coarse equalization (legacy top-up can
+  overshoot; non-default Argon2id parameters are not
+  normalized), and the quick start/example use `verify_login`;
+  `verify_password` is labelled not-for-login. Test declaration
+  count superseded by the KDF-06/15/18/19 entry above; no
+  passed count is claimed here (`passed_substantive`/official
+  remains null until a public CI tuple on a named SHA exists).
 
 - **Audit hardening.** Session data is capped at 1900 bytes so a
   maximum-size signed session value always fits the 4096-byte
@@ -16,8 +67,9 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   it for server-side fetches.
 
 - **Breaking (differential-review security closure).** Passwords
-  are capped at 1024 bytes: empty/over-cap passwords hash to `""`
-  and never verify (never truncated); `password_needs_rehash`
+  are capped at 1024 bytes: empty/over-cap passwords are refused
+  (see the W28 entry above for the current `Result` surface) and
+  never verify (never truncated); `password_needs_rehash`
   mirrors verify's caps so over-cap encodings are not reported
   current. New `verify_login` (dummy Argon2id work for
   unknown/damaged/hostile stored hashes, top-up after failed
@@ -45,7 +97,10 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   tab separators, redacts every field, and caps field work
   before redaction. New `KeyedRateLimiter` and
   `RateLimiter.retry_after_ms`. Wipe helpers black-box a content
-  checksum. Tests 56/56.
+  checksum. Test declaration count superseded by the W28 entry
+  above; no passed count is claimed here
+  (`passed_substantive`/official remains null until a public CI
+  tuple on a named SHA exists).
 
 - **Breaking (P2 security): decoder, cookie, CSP, URL/email,
   header, fetch-metadata, and audit hardening.**
@@ -126,9 +181,10 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   moved the example program to the `examples/` workspace member, and pinned
   the toolchain in `workspace.blood`.
 
-## [Unreleased]
+- Tested with Blood 0.0.28.
 
 ## [0.3.0] - 2026-12-31
+
 
 ### Added
 
@@ -154,7 +210,9 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   capped at 2,000,000 iterations, encoded hashes over 1024
   characters and short salts/tags are rejected.
 
+
 ## [0.2.0] - 2026-12-31
+
 
 ### Added
 
@@ -170,7 +228,9 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   output moved to `hash_password_scrypt`. Stored scrypt and
   PBKDF2 hashes still verify and are flagged for rehash.
 
+
 ## [0.1.0] - 2026-12-31
+
 
 ### Added
 
