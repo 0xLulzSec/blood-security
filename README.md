@@ -10,9 +10,9 @@ Pure Blood. No FFI. Every cryptographic primitive is implemented from its public
 
 | Area | What you get | Standard |
 |---|---|---|
-| Password hashing | scrypt `n=32768, r=8, p=1`, 16-byte OS salt, encoded format with parameter upgrade detection | RFC 7914, OWASP parameters |
-| Password hashing (alt) | PBKDF2-HMAC-SHA256, 600,000 iterations | RFC 8018, OWASP parameters |
-| Hashing / MAC | SHA-256, HMAC-SHA256 | FIPS 180-4, RFC 2104 |
+| Password hashing | **Argon2id** `m=19456 KiB, t=2, p=1`, 16-byte OS salt, 32-byte tag, PHC encoded format with parameter upgrade detection | RFC 9106, OWASP parameters |
+| Password hashing (alt) | scrypt `n=32768, r=8, p=1`; PBKDF2-HMAC-SHA256, 600,000 iterations — both still verify, flagged for rehash | RFC 7914 / RFC 8018, OWASP parameters |
+| Hashing / MAC | SHA-256, HMAC-SHA256, BLAKE2b (variable output) | FIPS 180-4, RFC 2104, RFC 7693 |
 | Constant-time compare | All token/signature/password comparisons | No early exit, length folded in |
 | Secure random | OS randomness via the Blood `Random` service, fail-closed | No weak fallback, ever |
 | CSRF | Double-submit token bound to session id via HMAC | Constant-time verify |
@@ -27,7 +27,7 @@ Pure Blood. No FFI. Every cryptographic primitive is implemented from its public
 ## Install
 
 ```bash
-blood pkg add github:0xLulzSec/blood-security@v0.1.0 --name blood_security
+blood pkg add github:0xLulzSec/blood-security@v0.2.0 --name blood_security
 ```
 
 Grant the `Random` capability on the dependency edge; salts and tokens come from operating-system randomness, fail-closed.
@@ -40,9 +40,12 @@ Or vendor the package and add it as a path dependency in `package.blood`.
 namespace my_app
 
 pub fn main() needs { std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
-    // Hash a password (scrypt, OWASP parameters)
+    // Hash a password (Argon2id, OWASP parameters, PHC format)
     let encoded = blood_security.hash_password("correct horse battery staple")?
     let ok = blood_security.verify_password("correct horse battery staple", encoded)
+    // After a successful login, upgrade stored hashes when this is true
+    // (older algorithm, older version, or weaker parameters).
+    let upgrade = blood_security.password_needs_rehash(encoded)
 
     // Signed session token with expiry
     let secret = blood_security.bytes_of("load-this-from-your-secret-store")
@@ -51,26 +54,29 @@ pub fn main() needs { std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, s
     // Strict security headers for every response
     let headers = blood_security.security_headers()
 
-    std.sys.Stdio.write_out("ok=${ok}\n")?
+    std.sys.Stdio.write_out("ok=${ok} upgrade=${upgrade}\n")?
 }
 ```
 
 ## Proven by tests
 
-`blood test --release` — **19 passed, 0 failed** (Blood 0.0.28):
+`blood test --release` — **22 passed, 0 failed** (Blood 0.0.28):
 
 - SHA-256 against FIPS 180-4 vectors (empty, `abc`, multi-block)
 - HMAC-SHA256 against RFC 4231 test case 1
 - PBKDF2-HMAC-SHA256 against published vectors (1 and 4096 iterations)
 - scrypt against the RFC 7914 test vector
-- Password hash → verify → wrong-password rejection, parameter-upgrade detection, hostile parameter rejection (DoS guard on encoded hashes)
+- BLAKE2b against published vectors (empty, `abc`, 32-byte output)
+- Argon2d, Argon2i, and Argon2id against all three RFC 9106 section 5 test vectors (secret key and associated data included)
+- A PHC-encoded Argon2id hash produced outside this package verifies here; wrong password rejected
+- Password hash → verify → wrong-password rejection for Argon2id (preferred), scrypt, and PBKDF2; parameter-upgrade detection; hostile parameter rejection (DoS guard on encoded hashes, including Argon2 memory/pass/lane caps)
 - Session token tamper, wrong-key, and expiry rejection; rotation from a previous secret
 - CSRF double-submit: forged value, wrong session, and wrong secret all rejected
 - Rate limiter burst, exhaustion, and refill
 - Validation: script injection, credential-in-URL, and scheme tricks rejected
 - Header set completeness, CSP builder override, cookie attributes, audit hook
 
-Measured on the build machine (release binary): scrypt hash + verify ≈ 0.5 s total. Tune parameters to your hardware; the defaults follow OWASP guidance.
+Measured on the build machine (release binary): Argon2id hash + verify at the default parameters ≈ 0.5 s total. Tune parameters to your hardware; the defaults follow OWASP guidance.
 
 ## How it compares
 
@@ -78,7 +84,7 @@ Feature coverage against what general-purpose stacks typically ship in their sta
 
 | Capability | blood-security | Typical framework default |
 |---|---|---|
-| Memory-hard password hashing by default | ✅ scrypt OWASP params | ⚠️ often bcrypt/PBKDF2, sometimes fast hash |
+| Memory-hard password hashing by default | ✅ Argon2id OWASP params | ⚠️ often bcrypt/PBKDF2, sometimes fast hash |
 | Constant-time token compare everywhere | ✅ | ⚠️ varies by helper |
 | CSRF double-submit bound to session | ✅ | ✅ usually |
 | Session expiry + secret rotation built in | ✅ | ⚠️ rotation often manual |
@@ -92,7 +98,10 @@ Feature coverage against what general-purpose stacks typically ship in their sta
 ## Honest limits
 
 - **Not audited.** This code has not had an independent security audit. It is not a substitute for one. See [SECURITY.md](SECURITY.md).
-- **Argon2id is the current first choice for password hashing** (OWASP). It is not implemented here yet; scrypt with OWASP parameters is the proven memory-hard option in this package today, with PBKDF2-HMAC-SHA256 at 600,000 iterations as the alternative. Argon2id is on the roadmap and will only ship with published test vectors passing.
+- **Argon2id lanes run sequentially.** With `p > 1` the lanes are computed slice by slice on one thread; the result is identical, the wall-clock benefit of parallel lanes is not there. The default `p=1` is unaffected.
+- **No memory wiping guarantee.** Password and key material in memory is not explicitly zeroized after use; the runtime and allocator decide when it is overwritten.
+- **Verification caps.** Encoded Argon2id hashes with `m > 262144 KiB`, `t > 10`, `p > 16`, or `m * t > 1048576` are rejected before any KDF work, so a tampered stored hash cannot turn login into a denial of service. Hashes produced elsewhere above those caps will not verify here.
+- **Argon2d and Argon2i are exposed for completeness** (and so every RFC 9106 vector is checked); Argon2id is the variant to use for passwords.
 - **Pure Blood means no hardware acceleration.** SHA-256 here does not use SHA-NI. That is a performance limit, not a correctness one — parameters are set so the work factor stays meaningful.
 - **Constant-time is algorithmic.** The compare loops never exit early, but no pure-language implementation can promise cycle-exact timing on every CPU. Treat it as the standard defense, not a physical guarantee.
 - **Blood itself is pre-alpha** and its own cryptography/TLS are unaudited upstream. This package does not depend on upstream crypto; it implements its primitives from spec.

@@ -23,6 +23,25 @@ test "scrypt rfc7914 vector" {
     assert hex_encode(dk) == "77d6576238657b203b19ca42c18a0497f16b4844e3074ae8dfdffa3fede21442fcd0069ded0948f8326a753a0fc81f17e8d3e0fb2e0d3628cf35e20c38d18906"
 }
 
+test "blake2b rfc7693 vectors" {
+    assert hex_encode(blake2b_512(bytes_of(""))) == "786a02f742015903c6c6fd852552d272912f4740e15847618a86e217f71f5419d25e1031afee585313896444934eb04b903a685b1448b755d56f701afe9be2ce"
+    assert hex_encode(blake2b_512(bytes_of("abc"))) == "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923"
+    assert hex_encode(blake2b(32, bytes_of("abc"))) == "bddd813c634239723171ef3fee98579b94964e3bb1cb3e427262c8c068d52319"
+}
+
+test "argon2 rfc9106 vectors" {
+    // RFC 9106 section 5: password 32x0x01, salt 16x0x02,
+    // secret 8x0x03, associated data 12x0x04, m=32 KiB, t=3,
+    // p=4 lanes, 32-byte tag, version 0x13.
+    let pw = Vec.filled<u8>(32, 1)
+    let salt = Vec.filled<u8>(16, 2)
+    let secret = Vec.filled<u8>(8, 3)
+    let ad = Vec.filled<u8>(12, 4)
+    assert hex_encode(argon2(pw, salt, secret, ad, 3, 32, 4, 32, 0)) == "512b391b6f1162975371d30919734294f868e3be3984f3c1a13a4db9fabe4acb"
+    assert hex_encode(argon2(pw, salt, secret, ad, 3, 32, 4, 32, 1)) == "c814d9d1dc7f37aa13f0d77f2494bda1c8de6b016dd388d29952a4c4672b6ce8"
+    assert hex_encode(argon2id_keyed(pw, salt, secret, ad, 3, 32, 4, 32)) == "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659"
+}
+
 test "constant time eq" {
     assert constant_time_eq_str("secret-token", "secret-token")
     assert !constant_time_eq_str("secret-token", "secret-tokem")
@@ -42,13 +61,31 @@ test "hex and b64url roundtrip" {
     assert match dec { .Ok(v) => str_of(v) == "hello?", .Err(_) => false }
 }
 
-test "password hash verify scrypt" {
+test "password hash verify argon2id preferred" {
     provide { std.sys.Random.Live } {
     let encoded = hash_password("correct horse battery staple")?
-    assert encoded.starts_with("$$scrypt$$n=32768,r=8,p=1$$")
+    assert encoded.starts_with("$$argon2id$$v=19$$m=19456,t=2,p=1$$")
     assert verify_password("correct horse battery staple", encoded)
     assert !verify_password("wrong horse battery staple", encoded)
     assert !password_needs_rehash(encoded)
+    // Hostile stored parameters are rejected before KDF work.
+    assert !verify_password("x", "$$argon2id$$v=19$$m=999999999,t=2,p=1$$c29tZXNhbHQ$$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    assert !verify_password("x", "$$argon2id$$v=16$$m=19456,t=2,p=1$$c29tZXNhbHQ$$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    assert password_needs_rehash("$$argon2id$$v=19$$m=4096,t=1,p=1$$c29tZXNhbHQ$$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    // PHC string produced outside this package verifies here:
+    // password "password", salt "somesalt", m=65536, t=3, p=4.
+    assert verify_password("password", "$$argon2id$$v=19$$m=65536,t=3,p=4$$c29tZXNhbHQ$$Zh/vvW8pvLyPRkarwyqdekZFu1wFlTf4pVh/Ma2+zM0")
+    assert !verify_password("passwore", "$$argon2id$$v=19$$m=65536,t=3,p=4$$c29tZXNhbHQ$$Zh/vvW8pvLyPRkarwyqdekZFu1wFlTf4pVh/Ma2+zM0")
+    }
+}
+
+test "password hash verify scrypt legacy" {
+    provide { std.sys.Random.Live } {
+    let encoded = hash_password_scrypt("correct horse battery staple")?
+    assert encoded.starts_with("$$scrypt$$n=32768,r=8,p=1$$")
+    assert verify_password("correct horse battery staple", encoded)
+    assert !verify_password("wrong horse battery staple", encoded)
+    assert password_needs_rehash(encoded)
     }
 }
 

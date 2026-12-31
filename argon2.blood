@@ -1,0 +1,444 @@
+namespace blood_security
+
+// ---------- BLAKE2b (RFC 7693) ----------
+//
+// Variable-output BLAKE2b with no key, fanout 1, depth 1. Argon2
+// (RFC 9106) builds on BLAKE2b and on the variable-length hash H'
+// defined below. Verified against published vectors in tests.blood.
+
+fn blake2b_iv() -> Vec<u64> {
+    [
+        7640891576956012808, 13503953896175478587,
+        4354685564936845355, 11912009170470909681,
+        5840696475078001361, 11170449401992604703,
+        2270897969802886507, 6620516959819538809,
+    ]
+}
+
+fn blake2b_sigma() -> Vec<u64> {
+    [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3,
+        11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4,
+        7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8,
+        9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13,
+        2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9,
+        12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11,
+        13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10,
+        6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5,
+        10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0,
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3,
+    ]
+}
+
+fn rotr64(x: u64, n: u64) -> u64 { (x >> n) | (x << (64 - n)) }
+
+@overflow(wrap)
+fn blake2b_g(mut v: Vec<u64>, a: u64, b: u64, c: u64, d: u64, x: u64, y: u64) {
+    v[a] = v[a] + v[b] + x
+    v[d] = rotr64(v[d] ^ v[a], 32)
+    v[c] = v[c] + v[d]
+    v[b] = rotr64(v[b] ^ v[c], 24)
+    v[a] = v[a] + v[b] + y
+    v[d] = rotr64(v[d] ^ v[a], 16)
+    v[c] = v[c] + v[d]
+    v[b] = rotr64(v[b] ^ v[c], 63)
+}
+
+@overflow(wrap)
+fn blake2b_compress(mut h: Vec<u64>, data: Vec<u8>, offset: u64, block_len: u64, counter: u64, last: bool) {
+    let m = Vec.filled<u64>(16, 0)
+    let i: u64 = 0
+    loop {
+        if i >= block_len { break }
+        m[i / 8] = m[i / 8] | (data[offset + i].to_u64() << ((i % 8) * 8))
+        i = i + 1
+    }
+    let iv = blake2b_iv()
+    let v = Vec.filled<u64>(16, 0)
+    let j: u64 = 0
+    loop {
+        if j >= 8 { break }
+        v[j] = h[j]
+        v[j + 8] = iv[j]
+        j = j + 1
+    }
+    v[12] = v[12] ^ counter
+    if last { v[14] = ~v[14] }
+    let sigma = blake2b_sigma()
+    let round: u64 = 0
+    loop {
+        if round >= 12 { break }
+        let s = round * 16
+        blake2b_g(mut v, 0, 4, 8, 12, m[sigma[s]], m[sigma[s + 1]])
+        blake2b_g(mut v, 1, 5, 9, 13, m[sigma[s + 2]], m[sigma[s + 3]])
+        blake2b_g(mut v, 2, 6, 10, 14, m[sigma[s + 4]], m[sigma[s + 5]])
+        blake2b_g(mut v, 3, 7, 11, 15, m[sigma[s + 6]], m[sigma[s + 7]])
+        blake2b_g(mut v, 0, 5, 10, 15, m[sigma[s + 8]], m[sigma[s + 9]])
+        blake2b_g(mut v, 1, 6, 11, 12, m[sigma[s + 10]], m[sigma[s + 11]])
+        blake2b_g(mut v, 2, 7, 8, 13, m[sigma[s + 12]], m[sigma[s + 13]])
+        blake2b_g(mut v, 3, 4, 9, 14, m[sigma[s + 14]], m[sigma[s + 15]])
+        round = round + 1
+    }
+    let k: u64 = 0
+    loop {
+        if k >= 8 { break }
+        h[k] = h[k] ^ v[k] ^ v[k + 8]
+        k = k + 1
+    }
+}
+
+// BLAKE2b with a digest length of 1..64 bytes.
+pub fn blake2b(out_len: u64, data: Vec<u8>) -> Vec<u8> {
+    let h = blake2b_iv()
+    // Parameter block: digest length, key length 0, fanout 1, depth 1.
+    h[0] = h[0] ^ (16842752 ^ out_len)
+    let offset: u64 = 0
+    loop {
+        let remaining = data.len() - offset
+        if remaining > 128 {
+            blake2b_compress(mut h, data, offset, 128, offset + 128, false)
+            offset = offset + 128
+        } else {
+            blake2b_compress(mut h, data, offset, remaining, data.len(), true)
+            break
+        }
+    }
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if out.len() >= out_len { break }
+        out.push(((h[i / 8] >> ((i % 8) * 8)) & 255).to_u8())
+        i = i + 1
+    }
+    out
+}
+
+pub fn blake2b_512(data: Vec<u8>) -> Vec<u8> { blake2b(64, data) }
+
+// ---------- Argon2 (RFC 9106, version 0x13) ----------
+//
+// Memory-hard password hashing. Argon2id is the preferred variant
+// for password storage; Argon2d and Argon2i are exposed through
+// the generic entry point so every published RFC 9106 vector can
+// be checked in tests.blood.
+
+fn push_le32(mut out: Vec<u8>, x: u64) {
+    out.push((x & 255).to_u8())
+    out.push(((x >> 8) & 255).to_u8())
+    out.push(((x >> 16) & 255).to_u8())
+    out.push(((x >> 24) & 255).to_u8())
+}
+
+fn push_bytes(mut out: Vec<u8>, bs: Vec<u8>) {
+    for b in bs { out.push(b) }
+}
+
+// H' from RFC 9106 section 3.2: variable-length hash built on
+// BLAKE2b. Short outputs hash directly; long outputs chain
+// 32-byte prefixes of successive BLAKE2b-512 digests.
+fn blake2b_long(out_len: u64, data: Vec<u8>) -> Vec<u8> {
+    let input = Vec.new<u8>()
+    push_le32(mut input, out_len)
+    push_bytes(mut input, data)
+    if out_len <= 64 {
+        return blake2b(out_len, input)
+    }
+    let out = Vec.new<u8>()
+    let v = blake2b_512(input)
+    let i: u64 = 0
+    loop {
+        if i >= 32 { break }
+        out.push(v[i])
+        i = i + 1
+    }
+    // Full 32-byte chunks still to emit before the final block.
+    let chunks = (out_len + 31) / 32 - 2
+    let done: u64 = 1
+    loop {
+        if done >= chunks { break }
+        v = blake2b_512(v)
+        let j: u64 = 0
+        loop {
+            if j >= 32 { break }
+            out.push(v[j])
+            j = j + 1
+        }
+        done = done + 1
+    }
+    push_bytes(mut out, blake2b(out_len - 32 * chunks, v))
+    out
+}
+
+@overflow(wrap)
+fn blamka_f(a: u64, b: u64) -> u64 {
+    a + b + 2 * (a & 4294967295) * (b & 4294967295)
+}
+
+fn blamka_g(mut v: Vec<u64>, a: u64, b: u64, c: u64, d: u64) {
+    v[a] = blamka_f(v[a], v[b])
+    v[d] = rotr64(v[d] ^ v[a], 32)
+    v[c] = blamka_f(v[c], v[d])
+    v[b] = rotr64(v[b] ^ v[c], 24)
+    v[a] = blamka_f(v[a], v[b])
+    v[d] = rotr64(v[d] ^ v[a], 16)
+    v[c] = blamka_f(v[c], v[d])
+    v[b] = rotr64(v[b] ^ v[c], 63)
+}
+
+// The modified BLAKE2 round P over 16 words given by index.
+fn blamka_p(mut v: Vec<u64>, i0: u64, i1: u64, i2: u64, i3: u64, i4: u64, i5: u64, i6: u64, i7: u64, i8: u64, i9: u64, i10: u64, i11: u64, i12: u64, i13: u64, i14: u64, i15: u64) {
+    blamka_g(mut v, i0, i4, i8, i12)
+    blamka_g(mut v, i1, i5, i9, i13)
+    blamka_g(mut v, i2, i6, i10, i14)
+    blamka_g(mut v, i3, i7, i11, i15)
+    blamka_g(mut v, i0, i5, i10, i15)
+    blamka_g(mut v, i1, i6, i11, i12)
+    blamka_g(mut v, i2, i7, i8, i13)
+    blamka_g(mut v, i3, i4, i9, i14)
+}
+
+// Compression function G over 1024-byte blocks held as 128 words
+// in a flat word array. Blocks are addressed by block index.
+// R = prev XOR ref, Q = P applied to the rows then the columns
+// of R, output = Q XOR R, additionally XORed with the block
+// being replaced on passes after the first (version 0x13).
+fn argon2_fill_block(mut mem: Vec<u64>, prev_block: u64, ref_block: u64, cur_block: u64, with_xor: bool, mut r: Vec<u64>, mut q: Vec<u64>) {
+    let prev = prev_block * 128
+    let refr = ref_block * 128
+    let cur = cur_block * 128
+    let i: u64 = 0
+    loop {
+        if i >= 128 { break }
+        r[i] = mem[prev + i] ^ mem[refr + i]
+        q[i] = r[i]
+        i = i + 1
+    }
+    let row: u64 = 0
+    loop {
+        if row >= 8 { break }
+        let b = row * 16
+        blamka_p(mut q, b, b + 1, b + 2, b + 3, b + 4, b + 5, b + 6, b + 7, b + 8, b + 9, b + 10, b + 11, b + 12, b + 13, b + 14, b + 15)
+        row = row + 1
+    }
+    let col: u64 = 0
+    loop {
+        if col >= 8 { break }
+        let b = col * 2
+        blamka_p(mut q, b, b + 1, b + 16, b + 17, b + 32, b + 33, b + 48, b + 49, b + 64, b + 65, b + 80, b + 81, b + 96, b + 97, b + 112, b + 113)
+        col = col + 1
+    }
+    let j: u64 = 0
+    loop {
+        if j >= 128 { break }
+        let val = q[j] ^ r[j]
+        mem[cur + j] = if with_xor { val ^ mem[cur + j] } else { val }
+        j = j + 1
+    }
+}
+
+// Map the low 32 bits of a pseudo-random word to a reference
+// block position inside a lane, per RFC 9106 section 3.4.2.
+fn argon2_index_alpha(pass: u64, slice: u64, index: u64, same_lane: bool, segment_length: u64, lane_length: u64, pseudo_rand: u64) -> u64 {
+    let area: u64 = if pass == 0 {
+        if slice == 0 {
+            index - 1
+        } else if same_lane {
+            slice * segment_length + index - 1
+        } else if index == 0 {
+            slice * segment_length - 1
+        } else {
+            slice * segment_length
+        }
+    } else {
+        if same_lane {
+            lane_length - segment_length + index - 1
+        } else if index == 0 {
+            lane_length - segment_length - 1
+        } else {
+            lane_length - segment_length
+        }
+    }
+    let rel = pseudo_rand & 4294967295
+    let rel2 = (rel * rel) >> 32
+    let rel3 = area - 1 - ((area * rel2) >> 32)
+    let start: u64 = if pass == 0 {
+        0
+    } else if slice == 3 {
+        0
+    } else {
+        (slice + 1) * segment_length
+    }
+    (start + rel3) % lane_length
+}
+
+// One address block for data-independent addressing. The scratch
+// array holds four blocks: zero block, input block, temporary
+// block, address block. The input block counter advances by one
+// for every address block produced.
+fn argon2_next_address_block(mut scratch: Vec<u64>, mut r: Vec<u64>, mut q: Vec<u64>) {
+    scratch[128 + 6] = scratch[128 + 6] + 1
+    argon2_fill_block(mut scratch, 0, 1, 2, false, mut r, mut q)
+    argon2_fill_block(mut scratch, 0, 2, 3, false, mut r, mut q)
+}
+
+// Generic Argon2, version 0x13. variant: 0 = Argon2d, 1 =
+// Argon2i, 2 = Argon2id. memory_kib is the memory size in KiB
+// (1 KiB blocks); RFC 9106 requires memory_kib >= 8 * lanes.
+// secret and ad may be empty. Returns an empty vector when a
+// parameter is outside the usable range.
+pub fn argon2(password: Vec<u8>, salt: Vec<u8>, secret: Vec<u8>, ad: Vec<u8>, time_cost: u64, memory_kib: u64, lanes: u64, out_len: u64, variant: u64) -> Vec<u8> {
+    if time_cost < 1 || lanes < 1 || lanes > 16777215 || out_len < 4 || variant > 2 {
+        return Vec.new<u8>()
+    }
+    let segment_length = memory_kib / (4 * lanes)
+    let seg = if segment_length < 2 { 2 } else { segment_length }
+    let memory_blocks = seg * 4 * lanes
+    let lane_length = seg * 4
+
+    // H0: BLAKE2b-512 over the parameter encoding.
+    let h0_input = Vec.new<u8>()
+    push_le32(mut h0_input, lanes)
+    push_le32(mut h0_input, out_len)
+    push_le32(mut h0_input, memory_kib)
+    push_le32(mut h0_input, time_cost)
+    push_le32(mut h0_input, 19)
+    push_le32(mut h0_input, variant)
+    push_le32(mut h0_input, password.len())
+    push_bytes(mut h0_input, password)
+    push_le32(mut h0_input, salt.len())
+    push_bytes(mut h0_input, salt)
+    push_le32(mut h0_input, secret.len())
+    push_bytes(mut h0_input, secret)
+    push_le32(mut h0_input, ad.len())
+    push_bytes(mut h0_input, ad)
+    let h0 = blake2b_512(h0_input)
+
+    let mem = Vec.filled<u64>(memory_blocks * 128, 0)
+    let r = Vec.filled<u64>(128, 0)
+    let q = Vec.filled<u64>(128, 0)
+
+    // First two blocks of every lane: H'(H0 || block index || lane).
+    let lane: u64 = 0
+    loop {
+        if lane >= lanes { break }
+        let blk: u64 = 0
+        loop {
+            if blk >= 2 { break }
+            let input = Vec.new<u8>()
+            push_bytes(mut input, h0)
+            push_le32(mut input, blk)
+            push_le32(mut input, lane)
+            let bytes = blake2b_long(1024, input)
+            let base = (lane * lane_length + blk) * 128
+            let i: u64 = 0
+            loop {
+                if i >= 128 { break }
+                let w: u64 = 0
+                let k: u64 = 0
+                loop {
+                    if k >= 8 { break }
+                    w = w | (bytes[i * 8 + k].to_u64() << (k * 8))
+                    k = k + 1
+                }
+                mem[base + i] = w
+                i = i + 1
+            }
+            blk = blk + 1
+        }
+        lane = lane + 1
+    }
+
+    let scratch = Vec.filled<u64>(512, 0)
+    let pass: u64 = 0
+    loop {
+        if pass >= time_cost { break }
+        let slice: u64 = 0
+        loop {
+            if slice >= 4 { break }
+            let cur_lane: u64 = 0
+            loop {
+                if cur_lane >= lanes { break }
+                // Argon2i always addresses independently; Argon2id
+                // does so for the first half of the first pass.
+                let data_independent = variant == 1 || (variant == 2 && pass == 0 && slice < 2)
+                let starting_index: u64 = if pass == 0 && slice == 0 { 2 } else { 0 }
+                if data_independent {
+                    let z: u64 = 0
+                    loop {
+                        if z >= 512 { break }
+                        scratch[z] = 0
+                        z = z + 1
+                    }
+                    scratch[128] = pass
+                    scratch[129] = cur_lane
+                    scratch[130] = slice
+                    scratch[131] = memory_blocks
+                    scratch[132] = time_cost
+                    scratch[133] = variant
+                    if starting_index == 2 {
+                        argon2_next_address_block(mut scratch, mut r, mut q)
+                    }
+                }
+                let index = starting_index
+                loop {
+                    if index >= seg { break }
+                    let cur_pos = slice * seg + index
+                    let prev_pos = if cur_pos == 0 { lane_length - 1 } else { cur_pos - 1 }
+                    let pseudo_rand = if data_independent {
+                        if index % 128 == 0 {
+                            argon2_next_address_block(mut scratch, mut r, mut q)
+                        }
+                        scratch[384 + (index % 128)]
+                    } else {
+                        mem[(cur_lane * lane_length + prev_pos) * 128]
+                    }
+                    let ref_lane = if pass == 0 && slice == 0 {
+                        cur_lane
+                    } else {
+                        (pseudo_rand >> 32) % lanes
+                    }
+                    let ref_pos = argon2_index_alpha(pass, slice, index, ref_lane == cur_lane, seg, lane_length, pseudo_rand)
+                    argon2_fill_block(mut mem, cur_lane * lane_length + prev_pos, ref_lane * lane_length + ref_pos, cur_lane * lane_length + cur_pos, pass != 0, mut r, mut q)
+                    index = index + 1
+                }
+                cur_lane = cur_lane + 1
+            }
+            slice = slice + 1
+        }
+        pass = pass + 1
+    }
+
+    // XOR the last block of every lane, then expand with H'.
+    let final_bytes = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= 128 { break }
+        let w = mem[(lane_length - 1) * 128 + i]
+        let l: u64 = 1
+        loop {
+            if l >= lanes { break }
+            w = w ^ mem[(l * lane_length + lane_length - 1) * 128 + i]
+            l = l + 1
+        }
+        let k: u64 = 0
+        loop {
+            if k >= 8 { break }
+            final_bytes.push(((w >> (k * 8)) & 255).to_u8())
+            k = k + 1
+        }
+        i = i + 1
+    }
+    blake2b_long(out_len, final_bytes)
+}
+
+// Argon2id with an optional secret key and associated data.
+pub fn argon2id_keyed(password: Vec<u8>, salt: Vec<u8>, secret: Vec<u8>, ad: Vec<u8>, time_cost: u64, memory_kib: u64, lanes: u64, out_len: u64) -> Vec<u8> {
+    argon2(password, salt, secret, ad, time_cost, memory_kib, lanes, out_len, 2)
+}
+
+// Argon2id password hashing / key derivation.
+pub fn argon2id(password: Vec<u8>, salt: Vec<u8>, time_cost: u64, memory_kib: u64, lanes: u64, out_len: u64) -> Vec<u8> {
+    argon2(password, salt, Vec.new<u8>(), Vec.new<u8>(), time_cost, memory_kib, lanes, out_len, 2)
+}

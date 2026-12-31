@@ -1,8 +1,9 @@
 namespace blood_security
 
 // blood-security: application security toolkit in pure Blood.
-// SHA-256 / HMAC / PBKDF2 / scrypt implemented from their public specs
-// (FIPS 180-4, RFC 2104, RFC 8018, RFC 7914) and verified against
+// SHA-256 / HMAC / PBKDF2 / scrypt / BLAKE2b / Argon2 implemented
+// from their public specs (FIPS 180-4, RFC 2104, RFC 8018,
+// RFC 7914, RFC 7693, RFC 9106) and verified against
 // published test vectors in tests.blood. See SECURITY.md for the
 // threat model and honest limits. This code has not been audited.
 

@@ -3,7 +3,8 @@
 ## Status
 
 blood-security is **unaudited**. It implements published algorithms
-(FIPS 180-4 SHA-256, RFC 2104 HMAC, RFC 8018 PBKDF2, RFC 7914 scrypt)
+(FIPS 180-4 SHA-256, RFC 2104 HMAC, RFC 7693 BLAKE2b, RFC 8018
+PBKDF2, RFC 7914 scrypt, RFC 9106 Argon2)
 in pure Blood and verifies them against published test vectors.
 Passing test vectors proves the math matches the spec; it does not
 prove the absence of side channels, misuse resistance in every
@@ -14,10 +15,12 @@ this package as a substitute for an independent security audit.
 
 In scope — defenses this package provides:
 
-- **Offline password cracking** after a database leak: memory-hard
-  scrypt (OWASP parameters) or PBKDF2-HMAC-SHA256 at 600,000
-  iterations, per-password 16-byte OS salt, encoded parameters with
-  upgrade detection (`password_needs_rehash`).
+- **Offline password cracking** after a database leak: Argon2id
+  (RFC 9106) at OWASP parameters (`m=19456 KiB, t=2, p=1`) by
+  default, per-password 16-byte OS salt, PHC-encoded parameters
+  with upgrade detection (`password_needs_rehash`). Stored scrypt
+  and PBKDF2-HMAC-SHA256 hashes still verify and are flagged for
+  rehash to Argon2id at next login.
 - **Timing attacks** on token, signature, CSRF, and password-hash
   comparison: constant-time compare with no early exit and length
   folded into the accumulator.
@@ -37,7 +40,9 @@ In scope — defenses this package provides:
 - **Weak randomness**: OS randomness only, fail-closed. An OS error
   propagates; there is no PRNG fallback anywhere in this package.
 - **Hostile stored data**: encoded password hashes with absurd
-  parameters are rejected before any KDF work (DoS guard);
+  parameters are rejected before any KDF work (DoS guard; for
+  Argon2id the caps are `m <= 262144 KiB`, `t <= 10`, `p <= 16`,
+  `m * t <= 1048576`, version 19 only);
   validation helpers are fail-closed with length caps.
 - **Auditability**: structured audit events with a caller-forwarded
   sink line; the API takes no secret material as event detail.
@@ -50,10 +55,9 @@ Out of scope — your deployment still owns:
 - Database access control, SQL parameterization, and authorization
   logic (who may do what) — this package authenticates tokens, it
   does not decide permissions.
-- Argon2id password hashing: the current OWASP first choice. Not
-  implemented yet; it will ship only with published test vectors
-  passing. Until then scrypt with OWASP parameters is the
-  memory-hard default here.
+- Memory wiping of password/key material after use, and parallel
+  execution of Argon2 lanes (`p > 1` lanes are computed
+  sequentially, slice by slice, with identical output).
 - Hardware side channels beyond algorithmic constant-time compare
   (cache, power, speculative execution) and cycle-exact timing.
 - Blood language/runtime itself, which is pre-alpha; upstream

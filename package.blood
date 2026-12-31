@@ -1,7 +1,7 @@
 /// Security layer for Blood applications with password hashing, signed sessions, CSRF tokens, rate limiting, and strict headers.
 Package {
     name: "blood_security"
-    version: "0.1.0"
+    version: "0.2.0"
     toolchain: "0.0.28"
     entry: "blood_security.main"
     caps: [.Stdio, .Random]
