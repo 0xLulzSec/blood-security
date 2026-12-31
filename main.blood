@@ -1,9 +1,0 @@
-namespace blood_security
-pub fn main() needs { std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
-    let encoded = hash_password("correct horse battery staple")?
-    std.sys.Stdio.write_out("${encoded}\nverify=${verify_password("correct horse battery staple", encoded)}\n")?
-    let tok = random_token(32)?
-    std.sys.Stdio.write_out("token=${tok}\n")?
-    let h = security_headers()
-    std.sys.Stdio.write_out("csp=${h.lookup("Content-Security-Policy") ?? ""}\n")?
-}
