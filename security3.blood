@@ -143,8 +143,24 @@ pub fn Csp.strict() -> Csp {
     Csp { directives: d }
 }
 
+// Strip characters that would let a directive or value break out
+// of its slot in the built header (semicolon starts a new
+// directive; CR/LF would split the header itself).
+fn header_safe(s: str) -> str {
+    let out = "".clone()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b == 59 || b == 13 || b == 10 { out.push(" ") }
+        else { out.push(s[i..i + 1]) }
+        i = i + 1
+    }
+    out
+}
+
 pub fn Csp.set(mut c: Csp, directive: str, value: str) {
-    c.directives.insert(directive.clone(), value.clone())
+    c.directives.insert(header_safe(directive), header_safe(value))
 }
 
 pub fn Csp.build(c: Csp) -> str {
@@ -177,9 +193,13 @@ pub fn security_headers() -> Map<str, str> {
     h
 }
 
-// Secure cookie attributes for session cookies.
+// Secure cookie attributes for session cookies. Name and value
+// are stripped of characters that could inject extra attributes
+// or split the header (`;`, CR, LF, space, `=` in the name).
 pub fn session_cookie(name: str, value: str, max_age_seconds: u64) -> str {
-    "${name}=${value}; Path=/; Max-Age=${max_age_seconds}; HttpOnly; Secure; SameSite=Lax"
+    let safe_name = header_safe(name).replace(" ", "").replace("=", "")
+    let safe_value = header_safe(value).replace(" ", "")
+    "${safe_name}=${safe_value}; Path=/; Max-Age=${max_age_seconds}; HttpOnly; Secure; SameSite=Lax"
 }
 
 // ---------- audit log hook ----------
@@ -203,8 +223,13 @@ pub fn AuditLog.new() -> AuditLog {
 // to forward to its sink (file, syslog, queue).
 // Secrets must never be passed as detail.
 pub fn AuditLog.record(mut log: AuditLog, at_unix: u64, kind: str, subject: str, detail: str) -> str {
-    log.events.push(AuditEvent { at_unix: at_unix, kind: kind.clone(), subject: subject.clone(), detail: detail.clone() })
-    "${at_unix} ${kind} ${subject} ${detail}"
+    // CR/LF in any field would forge extra log lines in the
+    // caller's sink; flatten them before storing or formatting.
+    let safe_kind = kind.replace("\n", " ").replace("\r", " ")
+    let safe_subject = subject.replace("\n", " ").replace("\r", " ")
+    let safe_detail = detail.replace("\n", " ").replace("\r", " ")
+    log.events.push(AuditEvent { at_unix: at_unix, kind: safe_kind.clone(), subject: safe_subject.clone(), detail: safe_detail.clone() })
+    "${at_unix} ${safe_kind} ${safe_subject} ${safe_detail}"
 }
 
 pub fn AuditLog.count(log: AuditLog) -> u64 { log.events.len() }

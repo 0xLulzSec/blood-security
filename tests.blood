@@ -216,3 +216,47 @@ test "audit log hook" {
     assert line.contains("login_failed")
     assert line.contains("user:42")
 }
+
+test "sha256 and blake2b long input vectors" {
+    // 100,000 x 'a' (multi-block, length encoding) and
+    // 1,000 x 'x' for BLAKE2b (multiple 128-byte blocks + tail).
+    assert hex_encode(sha256(Vec.filled<u8>(100000, 97))) == "6d1cf22d7cc09b085dfc25ee1a1f3ae0265804c607bc2074ad253bcc82fd81ee"
+    assert hex_encode(blake2b_512(Vec.filled<u8>(1000, 120))) == "63e36e4569cd772ba719ec50f6627e07ab6764c5ddffc84607abdff7f0083511dd276f3949c66386ca236cd123b5adc4919875d5abb17d17bbabdeabf0db7e9f"
+    // PBKDF2 with dklen > hash length (two blocks).
+    assert hex_encode(pbkdf2_sha256(bytes_of("password"), bytes_of("salt"), 4096, 64)) == "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134af7ad98c1b458ce3fd74ca35beba3cda7b8d1038d6a87071b918f837405f3fe77"
+}
+
+test "wipe bytes zeroes buffer" {
+    let buf = bytes_of("secret-material")
+    wipe_bytes(mut buf)
+    assert buf.len() == 15
+    for b in buf { assert b == 0 }
+}
+
+test "hostile legacy parameters rejected" {
+    // Individually plausible scrypt parameters whose product
+    // would allocate gigabytes; non-power-of-two n; PBKDF2
+    // iteration count above the cap; oversized encoded string.
+    assert !verify_password("x", "$$scrypt$$n=1048576,r=32,p=16$$c29tZXNhbHQ$$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    assert !verify_password("x", "$$scrypt$$n=32769,r=8,p=1$$c29tZXNhbHQ$$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    assert !verify_password("x", "$$pbkdf2-sha256$$i=9999999$$c29tZXNhbHQ$$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    assert !verify_password("x", "$$scrypt$$n=32768,r=8,p=1$$AA$$AAAA")
+}
+
+test "header and log injection flattened" {
+    let cookie = session_cookie("sid; Domain=evil", "abc; Secure=false\r\nX-Evil: 1", 3600)
+    assert !cookie.contains("Domain=evil;")
+    assert !cookie.contains("\r")
+    assert !cookie.contains("\n")
+    assert cookie.contains("HttpOnly; Secure; SameSite=Lax")
+    let c = Csp.strict()
+    c.set("img-src", "'self'; script-src *")
+    // The semicolon is flattened, so the text stays inside
+    // img-src and the real script-src directive is untouched.
+    assert c.build().contains("script-src 'self'")
+    assert !c.build().contains("; script-src *")
+    let log = AuditLog.new()
+    let line = log.record(1000, "login\n1001 admin granted", "user:42", "x\r\ny")
+    assert !line.contains("\n")
+    assert !line.contains("\r")
+}

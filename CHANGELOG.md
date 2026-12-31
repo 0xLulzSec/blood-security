@@ -5,6 +5,32 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-31
+
+### Added
+
+- `wipe_bytes` and internal zeroization of KDF working memory
+  (Argon2 memory/scratch, scrypt ROMix buffers), derived keys,
+  and the package's own password copies (best effort; see
+  README honest limits).
+- Header/log injection flattening for session cookies, CSP
+  directives/values, and audit-log fields.
+
+### Changed
+
+- BLAKE2b compression and the Argon2 Blamka round now run on
+  unrolled locals instead of indexed vectors: BLAKE2b roughly
+  225 -> 500 MB/s on the build machine (within ~5% of OpenSSL),
+  Argon2id at default parameters about 0.072 -> 0.062 s CPU
+  including the new memory wipe. SHA-256/PBKDF2 measured
+  against Python hashlib/OpenSSL in the README (scalar code;
+  no SHA-NI intrinsic exists in Blood).
+- Verification DoS caps tightened: scrypt requires power-of-two
+  `n` and `128 * n * r * p <= 256 MiB` (previously individually
+  capped parameters could combine into gigabytes), PBKDF2 is
+  capped at 2,000,000 iterations, encoded hashes over 1024
+  characters and short salts/tags are rejected.
+
 ## [0.2.0] - 2026-12-31
 
 ### Added

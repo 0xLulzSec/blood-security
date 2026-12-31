@@ -42,8 +42,21 @@ In scope — defenses this package provides:
 - **Hostile stored data**: encoded password hashes with absurd
   parameters are rejected before any KDF work (DoS guard; for
   Argon2id the caps are `m <= 262144 KiB`, `t <= 10`, `p <= 16`,
-  `m * t <= 1048576`, version 19 only);
+  `m * t <= 1048576`, version 19 only; for scrypt, `n` must be a
+  power of two and `128 * n * r * p <= 256 MiB`; PBKDF2 is
+  capped at 2,000,000 iterations; encoded strings over 1024
+  characters are rejected);
   validation helpers are fail-closed with length caps.
+- **Memory wiping (best effort)**: heap buffers this package
+  owns — Argon2 memory/scratch, scrypt ROMix buffers, derived
+  keys, its own password copies — are zeroized before being
+  dropped, and `wipe_bytes` is exposed for caller buffers.
+  Caller copies, the original password string, registers, stack
+  slots, and swapped pages are outside its reach.
+- **Header/log injection**: cookie name/value, CSP directive
+  and value, and audit-log fields are stripped/flattened of
+  `;`, CR, and LF so they cannot inject attributes, directives,
+  headers, or forged log lines.
 - **Auditability**: structured audit events with a caller-forwarded
   sink line; the API takes no secret material as event detail.
 
@@ -55,9 +68,10 @@ Out of scope — your deployment still owns:
 - Database access control, SQL parameterization, and authorization
   logic (who may do what) — this package authenticates tokens, it
   does not decide permissions.
-- Memory wiping of password/key material after use, and parallel
-  execution of Argon2 lanes (`p > 1` lanes are computed
-  sequentially, slice by slice, with identical output).
+- Parallel execution of Argon2 lanes (`p > 1` lanes are computed
+  sequentially, slice by slice, with identical output; the
+  default `p=1` is unaffected), and any memory-wiping guarantee
+  beyond the best-effort zeroization above.
 - Hardware side channels beyond algorithmic constant-time compare
   (cache, power, speculative execution) and cycle-exact timing.
 - Blood language/runtime itself, which is pre-alpha; upstream
