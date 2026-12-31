@@ -6,5 +6,5 @@ Run the package entry point:
 blood run .
 ```
 
-It hashes a password with Argon2id (PHC encoded), verifies it, mints a random
-token, and prints the strict Content-Security-Policy header.
+It hashes a password with Argon2id (PHC encoded), verifies it, and mints a
+random token. The encoded hash and token are never printed (redacted).
