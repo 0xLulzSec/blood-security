@@ -1,0 +1,333 @@
+namespace blood_security
+
+// ---------- scrypt (RFC 7914) ----------
+
+@overflow(wrap)
+fn salsa208_core(b: Vec<u32>) -> Vec<u32> {
+    let x = Vec.new<u32>()
+    for v in b { x.push(v) }
+    let round: u64 = 0
+    loop {
+        if round >= 4 { break }
+        // column rounds
+        x[4] = x[4] ^ ((x[0] + x[12]) << 7 | (x[0] + x[12]) >> 25)
+        x[8] = x[8] ^ ((x[4] + x[0]) << 9 | (x[4] + x[0]) >> 23)
+        x[12] = x[12] ^ ((x[8] + x[4]) << 13 | (x[8] + x[4]) >> 19)
+        x[0] = x[0] ^ ((x[12] + x[8]) << 18 | (x[12] + x[8]) >> 14)
+        x[9] = x[9] ^ ((x[5] + x[1]) << 7 | (x[5] + x[1]) >> 25)
+        x[13] = x[13] ^ ((x[9] + x[5]) << 9 | (x[9] + x[5]) >> 23)
+        x[1] = x[1] ^ ((x[13] + x[9]) << 13 | (x[13] + x[9]) >> 19)
+        x[5] = x[5] ^ ((x[1] + x[13]) << 18 | (x[1] + x[13]) >> 14)
+        x[14] = x[14] ^ ((x[10] + x[6]) << 7 | (x[10] + x[6]) >> 25)
+        x[2] = x[2] ^ ((x[14] + x[10]) << 9 | (x[14] + x[10]) >> 23)
+        x[6] = x[6] ^ ((x[2] + x[14]) << 13 | (x[2] + x[14]) >> 19)
+        x[10] = x[10] ^ ((x[6] + x[2]) << 18 | (x[6] + x[2]) >> 14)
+        x[3] = x[3] ^ ((x[15] + x[11]) << 7 | (x[15] + x[11]) >> 25)
+        x[7] = x[7] ^ ((x[3] + x[15]) << 9 | (x[3] + x[15]) >> 23)
+        x[11] = x[11] ^ ((x[7] + x[3]) << 13 | (x[7] + x[3]) >> 19)
+        x[15] = x[15] ^ ((x[11] + x[7]) << 18 | (x[11] + x[7]) >> 14)
+        // row rounds
+        x[1] = x[1] ^ ((x[0] + x[3]) << 7 | (x[0] + x[3]) >> 25)
+        x[2] = x[2] ^ ((x[1] + x[0]) << 9 | (x[1] + x[0]) >> 23)
+        x[3] = x[3] ^ ((x[2] + x[1]) << 13 | (x[2] + x[1]) >> 19)
+        x[0] = x[0] ^ ((x[3] + x[2]) << 18 | (x[3] + x[2]) >> 14)
+        x[6] = x[6] ^ ((x[5] + x[4]) << 7 | (x[5] + x[4]) >> 25)
+        x[7] = x[7] ^ ((x[6] + x[5]) << 9 | (x[6] + x[5]) >> 23)
+        x[4] = x[4] ^ ((x[7] + x[6]) << 13 | (x[7] + x[6]) >> 19)
+        x[5] = x[5] ^ ((x[4] + x[7]) << 18 | (x[4] + x[7]) >> 14)
+        x[11] = x[11] ^ ((x[10] + x[9]) << 7 | (x[10] + x[9]) >> 25)
+        x[8] = x[8] ^ ((x[11] + x[10]) << 9 | (x[11] + x[10]) >> 23)
+        x[9] = x[9] ^ ((x[8] + x[11]) << 13 | (x[8] + x[11]) >> 19)
+        x[10] = x[10] ^ ((x[9] + x[8]) << 18 | (x[9] + x[8]) >> 14)
+        x[12] = x[12] ^ ((x[15] + x[14]) << 7 | (x[15] + x[14]) >> 25)
+        x[13] = x[13] ^ ((x[12] + x[15]) << 9 | (x[12] + x[15]) >> 23)
+        x[14] = x[14] ^ ((x[13] + x[12]) << 13 | (x[13] + x[12]) >> 19)
+        x[15] = x[15] ^ ((x[14] + x[13]) << 18 | (x[14] + x[13]) >> 14)
+        round = round + 1
+    }
+    let out = Vec.new<u32>()
+    let i: u64 = 0
+    loop {
+        if i >= 16 { break }
+        out.push(x[i] + b[i])
+        i = i + 1
+    }
+    out
+}
+
+fn block_mix(b: Vec<u32>, r: u64) -> Vec<u32> {
+    let x = Vec.new<u32>()
+    let i: u64 = 0
+    loop {
+        if i >= 16 { break }
+        x.push(b[(2 * r - 1) * 16 + i])
+        i = i + 1
+    }
+    let y = Vec.filled<u32>(2 * r * 16, 0)
+    let blk: u64 = 0
+    loop {
+        if blk >= 2 * r { break }
+        let j: u64 = 0
+        loop {
+            if j >= 16 { break }
+            x[j] = x[j] ^ b[blk * 16 + j]
+            j = j + 1
+        }
+        x = salsa208_core(x)
+        let dest = if blk % 2 == 0 { (blk / 2) * 16 } else { (r + blk / 2) * 16 }
+        let j2: u64 = 0
+        loop {
+            if j2 >= 16 { break }
+            y[dest + j2] = x[j2]
+            j2 = j2 + 1
+        }
+        blk = blk + 1
+    }
+    y
+}
+
+fn integerify(b: Vec<u32>, r: u64) -> u64 {
+    let base = (2 * r - 1) * 16
+    b[base].to_u64() | (b[base + 1].to_u64() << 32)
+}
+
+fn ro_mix(b: Vec<u32>, mut v: Vec<Vec<u32>>, n: u64, r: u64) -> Vec<u32> {
+    let x = Vec.new<u32>()
+    for val in b { x.push(val) }
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let copy = Vec.new<u32>()
+        for val in x { copy.push(val) }
+        v[i] = copy
+        x = block_mix(x, r)
+        i = i + 1
+    }
+    let j: u64 = 0
+    loop {
+        if j >= n { break }
+        let idx = integerify(x, r) % n
+        let k: u64 = 0
+        loop {
+            if k >= x.len() { break }
+            x[k] = x[k] ^ v[idx][k]
+            k = k + 1
+        }
+        x = block_mix(x, r)
+        j = j + 1
+    }
+    x
+}
+
+fn le_bytes_to_words(bs: Vec<u8>) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    let i: u64 = 0
+    loop {
+        if i + 4 > bs.len() { break }
+        out.push(bs[i].to_u32() | (bs[i + 1].to_u32() << 8) | (bs[i + 2].to_u32() << 16) | (bs[i + 3].to_u32() << 24))
+        i = i + 4
+    }
+    out
+}
+
+fn words_to_le_bytes(ws: Vec<u32>) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for w in ws {
+        out.push(w.to_u8())
+        out.push((w >> 8).to_u8())
+        out.push((w >> 16).to_u8())
+        out.push((w >> 24).to_u8())
+    }
+    out
+}
+
+// scrypt KDF. n must be a power of two greater than 1.
+pub fn scrypt(password: Vec<u8>, salt: Vec<u8>, n: u64, r: u64, p: u64, dklen: u64) -> Vec<u8> {
+    let b = pbkdf2_sha256(password, salt, 1, p * 128 * r)
+    let words = le_bytes_to_words(b)
+    let chunk_words = 32 * r
+    let out_words = Vec.new<u32>()
+    let i: u64 = 0
+    loop {
+        if i >= p { break }
+        let chunk = Vec.new<u32>()
+        let j: u64 = 0
+        loop {
+            if j >= chunk_words { break }
+            chunk.push(words[i * chunk_words + j])
+            j = j + 1
+        }
+        let v = Vec.filled<Vec<u32>>(n, Vec.new<u32>())
+        let mixed = ro_mix(chunk, mut v, n, r)
+        for w in mixed { out_words.push(w) }
+        i = i + 1
+    }
+    pbkdf2_sha256(password, words_to_le_bytes(out_words), 1, dklen)
+}
+
+// ---------- secure random (OS) ----------
+
+// Random bytes from the operating system via the std Random service.
+// Fails closed: an OS error propagates, never a weak fallback.
+pub fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { std.os.Errno } {
+    let out = Vec.new<u8>()
+    loop {
+        if out.len() >= n { break }
+        let x = std.rand.below(4294967296)?
+        let s: u64 = 0
+        loop {
+            if out.len() >= n { break }
+            out.push(((x >> s) & 255).to_u8())
+            s = s + 8
+            if s >= 32 { break }
+        }
+    }
+    out
+}
+
+pub fn random_token(nbytes: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    b64url_encode(random_bytes(nbytes)?)
+}
+
+// ---------- password hashing ----------
+
+pub const DEFAULT_PBKDF2_ITERATIONS: u64 = 600000
+pub const DEFAULT_SCRYPT_N: u64 = 32768
+pub const DEFAULT_SCRYPT_R: u64 = 8
+pub const DEFAULT_SCRYPT_P: u64 = 1
+
+// Format: $$scrypt$$n=32768,r=8,p=1$$<salt b64url>$<hash b64url>
+pub fn hash_password(password: str) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let salt = random_bytes(16)?
+    let dk = scrypt(bytes_of(password), salt, DEFAULT_SCRYPT_N, DEFAULT_SCRYPT_R, DEFAULT_SCRYPT_P, 32)
+    "$$scrypt$$n=${DEFAULT_SCRYPT_N},r=${DEFAULT_SCRYPT_R},p=${DEFAULT_SCRYPT_P}$$${b64url_encode(salt)}$$${b64url_encode(dk)}"
+}
+
+pub fn hash_password_pbkdf2(password: str) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let salt = random_bytes(16)?
+    let dk = pbkdf2_sha256(bytes_of(password), salt, DEFAULT_PBKDF2_ITERATIONS, 32)
+    "$$pbkdf2-sha256$$i=${DEFAULT_PBKDF2_ITERATIONS}$$${b64url_encode(salt)}$$${b64url_encode(dk)}"
+}
+
+fn parse_param(params: str, key: str) -> u64 {
+    for part in params.split(",") {
+        let kv = part.split("=")
+        if kv.len() == 2 && kv[0] == key {
+            return std.num.parse_u64(kv[1]) ?? 0
+        }
+    }
+    0
+}
+
+pub fn verify_password(password: str, encoded: str) -> bool {
+    let parts = encoded.split("$")
+    // ["", algo, params, salt, hash]
+    if parts.len() != 5 { return false }
+    let salt_r = b64url_decode(parts[3])
+    let hash_r = b64url_decode(parts[4])
+    let salt = match salt_r { .Ok(v) => v, .Err(_) => return false }
+    let expected = match hash_r { .Ok(v) => v, .Err(_) => return false }
+    if expected.is_empty() || expected.len() > 64 { return false }
+    let dk = if parts[1] == "scrypt" {
+        let n = parse_param(parts[2], "n")
+        let r = parse_param(parts[2], "r")
+        let p = parse_param(parts[2], "p")
+        if n < 2 || n > 1048576 || r < 1 || r > 32 || p < 1 || p > 16 { return false }
+        scrypt(bytes_of(password), salt, n, r, p, expected.len())
+    } else if parts[1] == "pbkdf2-sha256" {
+        let it = parse_param(parts[2], "i")
+        if it < 1 || it > 10000000 { return false }
+        pbkdf2_sha256(bytes_of(password), salt, it, expected.len())
+    } else {
+        return false
+    }
+    constant_time_eq(dk, expected)
+}
+
+pub fn password_needs_rehash(encoded: str) -> bool {
+    let parts = encoded.split("$")
+    if parts.len() != 5 { return true }
+    if parts[1] != "scrypt" { return true }
+    parse_param(parts[2], "n") < DEFAULT_SCRYPT_N
+}
+
+// ---------- CSRF double-submit ----------
+
+// Token bound to the session id with HMAC; the cookie value and the
+// submitted form/header value must both equal it (double-submit),
+// compared in constant time.
+pub fn csrf_token(secret: Vec<u8>, session_id: str) -> str {
+    b64url_encode(hmac_sha256(secret, bytes_of("csrf:${session_id}")))
+}
+
+pub fn csrf_verify(secret: Vec<u8>, session_id: str, cookie_value: str, submitted_value: str) -> bool {
+    let expected = csrf_token(secret, session_id)
+    constant_time_eq_str(cookie_value, expected) && constant_time_eq_str(submitted_value, expected)
+}
+
+// ---------- signed session tokens with expiry + rotation ----------
+
+// Format: <b64url payload>.<exp unix>.<b64url HMAC(secret, payload.exp)>
+pub fn session_issue(secret: Vec<u8>, payload: str, now_unix: u64, ttl_seconds: u64) -> str {
+    let exp = now_unix + ttl_seconds
+    let body = "${b64url_encode(bytes_of(payload))}.${exp}"
+    "${body}.${b64url_encode(hmac_sha256(secret, bytes_of(body)))}"
+}
+
+pub fn session_verify(secret: Vec<u8>, token: str, now_unix: u64) -> Result<str, str> {
+    let parts = token.split(".")
+    if parts.len() != 3 { return .Err("malformed token") }
+    let body = "${parts[0]}.${parts[1]}"
+    let expected = b64url_encode(hmac_sha256(secret, bytes_of(body)))
+    if !constant_time_eq_str(parts[2], expected) { return .Err("bad signature") }
+    let exp = std.num.parse_u64(parts[1]) ?? 0
+    if now_unix >= exp { return .Err("token expired") }
+    match b64url_decode(parts[0]) {
+        .Ok(bs) => .Ok(str_of(bs)),
+        .Err(m) => .Err(m),
+    }
+}
+
+// Rotation: verify with the current secret, falling back to the
+// previous secret during a grace window, then re-issue under the
+// current secret. Returns the fresh token.
+pub fn session_rotate(current_secret: Vec<u8>, previous_secret: Vec<u8>, token: str, now_unix: u64, ttl_seconds: u64) -> Result<str, str> {
+    let r1 = session_verify(current_secret, token, now_unix)
+    let payload = match r1 {
+        .Ok(v) => v,
+        .Err(_) => match session_verify(previous_secret, token, now_unix) {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        },
+    }
+    .Ok(session_issue(current_secret, payload, now_unix, ttl_seconds))
+}
+
+// ---------- rate limit token bucket ----------
+
+pub struct RateLimiter {
+    capacity: f64
+    refill_per_second: f64
+    tokens: f64
+    last_unix_ms: u64
+}
+
+pub fn RateLimiter.new(capacity: f64, refill_per_second: f64, now_unix_ms: u64) -> RateLimiter {
+    RateLimiter { capacity: capacity, refill_per_second: refill_per_second, tokens: capacity, last_unix_ms: now_unix_ms }
+}
+
+// Returns true and consumes one token when allowed.
+pub fn RateLimiter.allow(mut rl: RateLimiter, now_unix_ms: u64) -> bool {
+    if now_unix_ms > rl.last_unix_ms {
+        let elapsed = (now_unix_ms - rl.last_unix_ms).to_f64() / 1000.0
+        rl.tokens = rl.tokens + elapsed * rl.refill_per_second
+        if rl.tokens > rl.capacity { rl.tokens = rl.capacity }
+        rl.last_unix_ms = now_unix_ms
+    }
+    if rl.tokens >= 1.0 {
+        rl.tokens = rl.tokens - 1.0
+        true
+    } else {
+        false
+    }
+}

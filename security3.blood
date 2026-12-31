@@ -1,0 +1,210 @@
+namespace blood_security
+
+// ---------- input validation (strict, fail-closed) ----------
+
+pub fn valid_length(s: str, min_len: u64, max_len: u64) -> bool {
+    s.len() >= min_len && s.len() <= max_len
+}
+
+fn is_alnum(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+pub fn valid_email(s: str) -> bool {
+    if s.len() < 3 || s.len() > 254 { return false }
+    let parts = s.split("@")
+    if parts.len() != 2 { return false }
+    let local = parts[0]
+    let domain = parts[1]
+    if local.is_empty() || local.len() > 64 { return false }
+    if domain.len() < 4 || !domain.contains(".") { return false }
+    if domain.starts_with(".") || domain.ends_with(".") || domain.contains("..") { return false }
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b <= 32 || b == 127 || b == 60 || b == 62 || b == 34 || b == 39 || b == 59 || b == 92 { return false }
+        i = i + 1
+    }
+    let labels = domain.split(".")
+    for label in labels {
+        if label.is_empty() || label.len() > 63 { return false }
+        if label.starts_with("-") || label.ends_with("-") { return false }
+        let j: u64 = 0
+        loop {
+            if j >= label.len() { break }
+            let b = label.byte(j)
+            if !is_alnum(b) && b != 45 { return false }
+            j = j + 1
+        }
+    }
+    let tld = labels[labels.len() - 1]
+    if tld.len() < 2 { return false }
+    true
+}
+
+// Only http/https URLs with a host; rejects credentials in URL,
+// whitespace/control characters, and scheme-relative tricks.
+pub fn valid_url(s: str) -> bool {
+    if s.len() < 10 || s.len() > 2048 { return false }
+    let rest = if s.starts_with("https://") { s[8..s.len()] }
+        else if s.starts_with("http://") { s[7..s.len()] }
+        else { return false }
+    if rest.is_empty() { return false }
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b <= 32 || b == 127 || b == 34 || b == 60 || b == 62 || b == 92 { return false }
+        i = i + 1
+    }
+    // host is up to first / ? #
+    let host_end: u64 = rest.len()
+    let j: u64 = 0
+    loop {
+        if j >= rest.len() { break }
+        let b = rest.byte(j)
+        if b == 47 || b == 63 || b == 35 { host_end = j; break }
+        j = j + 1
+    }
+    let host = rest[0..host_end]
+    if host.is_empty() || host.contains("@") { return false }
+    if !host.contains(".") && host != "localhost" { return false }
+    true
+}
+
+pub fn valid_username(s: str) -> bool {
+    if s.len() < 3 || s.len() > 32 { return false }
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if !is_alnum(b) && b != 95 && b != 45 && b != 46 { return false }
+        i = i + 1
+    }
+    true
+}
+
+// Password policy: length first (NIST SP 800-63B), no composition
+// rules, reject control characters and very long inputs (DoS guard).
+pub fn valid_password(s: str) -> bool {
+    if s.len() < 12 || s.len() > 256 { return false }
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b < 32 || b == 127 { return false }
+        i = i + 1
+    }
+    true
+}
+
+// ---------- output encoding ----------
+
+pub fn html_escape(s: str) -> str {
+    let out = "".clone()
+    let i: u64 = 0
+    let start: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        let rep = if b == 38 { "&amp;" } else if b == 60 { "&lt;" } else if b == 62 { "&gt;" } else if b == 34 { "&quot;" } else if b == 39 { "&#39;" } else { "" }
+        if !rep.is_empty() {
+            out.push(s[start..i])
+            out.push(rep)
+            start = i + 1
+        }
+        i = i + 1
+    }
+    out.push(s[start..s.len()])
+    out
+}
+
+// ---------- security headers + CSP ----------
+
+pub struct Csp {
+    directives: Map<str, str>
+}
+
+pub fn Csp.strict() -> Csp {
+    let d = Map.new<str, str>()
+    d.insert("default-src", "'none'")
+    d.insert("script-src", "'self'")
+    d.insert("style-src", "'self'")
+    d.insert("img-src", "'self' data:")
+    d.insert("font-src", "'self'")
+    d.insert("connect-src", "'self'")
+    d.insert("media-src", "'self'")
+    d.insert("object-src", "'none'")
+    d.insert("base-uri", "'none'")
+    d.insert("form-action", "'self'")
+    d.insert("frame-ancestors", "'none'")
+    d.insert("upgrade-insecure-requests", "")
+    Csp { directives: d }
+}
+
+pub fn Csp.set(mut c: Csp, directive: str, value: str) {
+    c.directives.insert(directive.clone(), value.clone())
+}
+
+pub fn Csp.build(c: Csp) -> str {
+    let parts = Vec.new<str>()
+    let order = ["default-src", "script-src", "style-src", "img-src", "font-src", "connect-src", "media-src", "object-src", "base-uri", "form-action", "frame-ancestors", "upgrade-insecure-requests"]
+    for name in order {
+        let v = c.directives.lookup(name)
+        if v is .Some(val) {
+            if val.is_empty() { parts.push(name.clone()) }
+            else { parts.push("${name} ${val}") }
+        }
+    }
+    std.text.join(parts, "; ")
+}
+
+// Strict default header set. HSTS assumes HTTPS everywhere;
+// do not send it from plain-HTTP development origins.
+pub fn security_headers() -> Map<str, str> {
+    let h = Map.new<str, str>()
+    h.insert("Content-Security-Policy", Csp.strict().build())
+    h.insert("Strict-Transport-Security", "max-age=63072000; includeSubDomains; preload")
+    h.insert("X-Content-Type-Options", "nosniff")
+    h.insert("X-Frame-Options", "DENY")
+    h.insert("Referrer-Policy", "no-referrer")
+    h.insert("Permissions-Policy", "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()")
+    h.insert("Cross-Origin-Opener-Policy", "same-origin")
+    h.insert("Cross-Origin-Embedder-Policy", "require-corp")
+    h.insert("Cross-Origin-Resource-Policy", "same-origin")
+    h.insert("Cache-Control", "no-store")
+    h
+}
+
+// Secure cookie attributes for session cookies.
+pub fn session_cookie(name: str, value: str, max_age_seconds: u64) -> str {
+    "${name}=${value}; Path=/; Max-Age=${max_age_seconds}; HttpOnly; Secure; SameSite=Lax"
+}
+
+// ---------- audit log hook ----------
+
+pub struct AuditEvent {
+    at_unix: u64
+    kind: str
+    subject: str
+    detail: str
+}
+
+pub struct AuditLog {
+    events: Vec<AuditEvent>
+}
+
+pub fn AuditLog.new() -> AuditLog {
+    AuditLog { events: Vec.new<AuditEvent>() }
+}
+
+// Records an event and returns the formatted line for the caller
+// to forward to its sink (file, syslog, queue).
+// Secrets must never be passed as detail.
+pub fn AuditLog.record(mut log: AuditLog, at_unix: u64, kind: str, subject: str, detail: str) -> str {
+    log.events.push(AuditEvent { at_unix: at_unix, kind: kind.clone(), subject: subject.clone(), detail: detail.clone() })
+    "${at_unix} ${kind} ${subject} ${detail}"
+}
+
+pub fn AuditLog.count(log: AuditLog) -> u64 { log.events.len() }

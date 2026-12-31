@@ -1,0 +1,327 @@
+namespace blood_security
+
+// blood-security: application security toolkit in pure Blood.
+// SHA-256 / HMAC / PBKDF2 / scrypt implemented from their public specs
+// (FIPS 180-4, RFC 2104, RFC 8018, RFC 7914) and verified against
+// published test vectors in tests.blood. See SECURITY.md for the
+// threat model and honest limits. This code has not been audited.
+
+// ---------- byte helpers ----------
+
+pub fn bytes_of(s: str) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        out.push(s.byte(i))
+        i = i + 1
+    }
+    out
+}
+
+pub fn str_of(bs: Vec<u8>) -> str {
+    let buf = std.bytes.Bytes.new()
+    for b in bs { buf.push_byte(b) }
+    buf.to_str() ?? ""
+}
+
+fn hex_digit(n: u8) -> u8 {
+    if n < 10 { 48 + n } else { 87 + n }
+}
+
+pub fn hex_encode(bs: Vec<u8>) -> str {
+    let buf = std.bytes.Bytes.new()
+    for b in bs {
+        buf.push_byte(hex_digit(b >> 4))
+        buf.push_byte(hex_digit(b & 15))
+    }
+    buf.to_str() ?? ""
+}
+
+fn hex_val(b: u8) -> i64 {
+    if b >= 48 && b <= 57 { (b - 48).to_i64() }
+    else if b >= 97 && b <= 102 { (b - 87).to_i64() }
+    else if b >= 65 && b <= 70 { (b - 55).to_i64() }
+    else { -1 }
+}
+
+pub fn hex_decode(s: str) -> Result<Vec<u8>, str> {
+    if s.len() % 2 != 0 { return .Err("odd hex length") }
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let hi = hex_val(s.byte(i))
+        let lo = hex_val(s.byte(i + 1))
+        if hi < 0 || lo < 0 { return .Err("invalid hex") }
+        out.push((hi * 16 + lo).to_u8())
+        i = i + 2
+    }
+    .Ok(out)
+}
+
+const B64: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+pub fn b64url_encode(bs: Vec<u8>) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= bs.len() { break }
+        let b0 = bs[i].to_u64()
+        let has1 = i + 1 < bs.len()
+        let has2 = i + 2 < bs.len()
+        let b1 = if has1 { bs[i + 1].to_u64() } else { 0 }
+        let b2 = if has2 { bs[i + 2].to_u64() } else { 0 }
+        buf.push_byte(B64.byte(b0 >> 2))
+        buf.push_byte(B64.byte(((b0 & 3) << 4) | (b1 >> 4)))
+        if has1 { buf.push_byte(B64.byte(((b1 & 15) << 2) | (b2 >> 6))) }
+        if has2 { buf.push_byte(B64.byte(b2 & 63)) }
+        i = i + 3
+    }
+    buf.to_str() ?? ""
+}
+
+fn b64_val(b: u8) -> i64 {
+    if b >= 65 && b <= 90 { (b - 65).to_i64() }
+    else if b >= 97 && b <= 122 { (b - 71).to_i64() }
+    else if b >= 48 && b <= 57 { (b + 4).to_i64() }
+    else if b == 45 { 62 }
+    else if b == 95 { 63 }
+    else { -1 }
+}
+
+pub fn b64url_decode(s: str) -> Result<Vec<u8>, str> {
+    let out = Vec.new<u8>()
+    let acc: u64 = 0
+    let nbits: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b != 61 {
+            let v = b64_val(b)
+            if v < 0 { return .Err("invalid base64url") }
+            acc = (acc << 6) | v.to_u64()
+            nbits = nbits + 6
+            if nbits >= 8 {
+                nbits = nbits - 8
+                out.push(((acc >> nbits) & 255).to_u8())
+            }
+        }
+        i = i + 1
+    }
+    .Ok(out)
+}
+
+// ---------- constant-time compare ----------
+
+// Compares every byte regardless of where a mismatch occurs.
+// Length difference is folded into the accumulator; the loop always
+// runs over the longer input.
+pub fn constant_time_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    let la = a.len()
+    let lb = b.len()
+    let n = if la > lb { la } else { lb }
+    let diff: u64 = la ^ lb
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let x = if i < la { a[i].to_u64() } else { 0 }
+        let y = if i < lb { b[i].to_u64() } else { 0 }
+        diff = diff | (x ^ y)
+        i = i + 1
+    }
+    diff == 0
+}
+
+pub fn constant_time_eq_str(a: str, b: str) -> bool {
+    constant_time_eq(bytes_of(a), bytes_of(b))
+}
+
+// ---------- SHA-256 (FIPS 180-4) ----------
+
+fn rotr(x: u32, n: u32) -> u32 { (x >> n) | (x << (32 - n)) }
+
+fn sha256_k() -> Vec<u32> {
+    [
+
+        1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221,
+        3624381080, 310598401, 607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580,
+        3835390401, 4022224774, 264347078, 604807628, 770255983, 1249150122, 1555081692, 1996064986,
+        2554220882, 2821834349, 2952996808, 3210313671, 3336571891, 3584528711, 113926993, 338241895,
+        666307205, 773529912, 1294757372, 1396182291, 1695183700, 1986661051, 2177026350, 2456956037,
+        2730485921, 2820302411, 3259730800, 3345764771, 3516065817, 3600352804, 4094571909, 275423344,
+        430227734, 506948616, 659060556, 883997877, 958139571, 1322822218, 1537002063, 1747873779,
+        1955562222, 2024104815, 2227730452, 2361852424, 2428436474, 2756734187, 3204031479, 3329325298,
+    ]
+}
+
+fn sha256_init() -> Vec<u32> {
+    [
+        1779033703, 3144134277, 1013904242, 2773480762,
+        1359893119, 2600822924, 528734635, 1541459225,
+    ]
+}
+
+@overflow(wrap)
+fn sha256_compress(mut h: Vec<u32>, k: Vec<u32>, mut w: Vec<u32>, msg: Vec<u8>, chunk: u64) {
+    let t: u64 = 0
+    loop {
+        if t >= 16 { break }
+        let j = chunk + t * 4
+        w[t] = (msg[j].to_u32() << 24) | (msg[j + 1].to_u32() << 16) | (msg[j + 2].to_u32() << 8) | msg[j + 3].to_u32()
+        t = t + 1
+    }
+    loop {
+        if t >= 64 { break }
+        let s0 = rotr(w[t - 15], 7) ^ rotr(w[t - 15], 18) ^ (w[t - 15] >> 3)
+        let s1 = rotr(w[t - 2], 17) ^ rotr(w[t - 2], 19) ^ (w[t - 2] >> 10)
+        w[t] = w[t - 16] + s0 + w[t - 7] + s1
+        t = t + 1
+    }
+    let a = h[0]
+    let b = h[1]
+    let c = h[2]
+    let d = h[3]
+    let e = h[4]
+    let f = h[5]
+    let g = h[6]
+    let hh = h[7]
+    let t2: u64 = 0
+    loop {
+        if t2 >= 64 { break }
+        let s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)
+        let ch = (e & f) ^ ((~e) & g)
+        let temp1 = hh + s1 + ch + k[t2] + w[t2]
+        let s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)
+        let maj = (a & b) ^ (a & c) ^ (b & c)
+        let temp2 = s0 + maj
+        hh = g
+        g = f
+        f = e
+        e = d + temp1
+        d = c
+        c = b
+        b = a
+        a = temp1 + temp2
+        t2 = t2 + 1
+    }
+    h[0] = h[0] + a
+    h[1] = h[1] + b
+    h[2] = h[2] + c
+    h[3] = h[3] + d
+    h[4] = h[4] + e
+    h[5] = h[5] + f
+    h[6] = h[6] + g
+    h[7] = h[7] + hh
+}
+
+// Hash `data` continuing from a state that has already absorbed
+// `already` bytes (a multiple of 64). Used to precompute HMAC pad
+// states once instead of re-hashing the pads on every iteration.
+fn sha256_state(h_in: Vec<u32>, data: Vec<u8>, already: u64) -> Vec<u8> {
+    let k = sha256_k()
+    let h = Vec.new<u32>()
+    for x in h_in { h.push(x) }
+    let msg = Vec.new<u8>()
+    for b in data { msg.push(b) }
+    let bitlen: u64 = (already + data.len()) * 8
+    msg.push(128)
+    loop {
+        if (already + msg.len()) % 64 == 56 { break }
+        msg.push(0)
+    }
+    let s: u64 = 56
+    loop {
+        msg.push(((bitlen >> s) & 255).to_u8())
+        if s == 0 { break }
+        s = s - 8
+    }
+    let w = Vec.filled<u32>(64, 0)
+    let chunk: u64 = 0
+    loop {
+        if chunk >= msg.len() { break }
+        sha256_compress(mut h, k, mut w, msg, chunk)
+        chunk = chunk + 64
+    }
+    let out = Vec.new<u8>()
+    for x in h {
+        out.push((x >> 24).to_u8())
+        out.push((x >> 16).to_u8())
+        out.push((x >> 8).to_u8())
+        out.push(x.to_u8())
+    }
+    out
+}
+
+pub fn sha256(data: Vec<u8>) -> Vec<u8> {
+    sha256_state(sha256_init(), data, 0)
+}
+
+pub fn sha256_hex(s: str) -> str { hex_encode(sha256(bytes_of(s))) }
+
+// ---------- HMAC-SHA256 (RFC 2104) ----------
+
+fn hmac_pad_state(key: Vec<u8>, pad: u8) -> Vec<u32> {
+    let k = if key.len() > 64 { sha256(key) } else { key }
+    let block = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= 64 { break }
+        let kb = if i < k.len() { k[i] } else { 0 }
+        block.push(kb ^ pad)
+        i = i + 1
+    }
+    let h = sha256_init()
+    let w = Vec.filled<u32>(64, 0)
+    sha256_compress(mut h, sha256_k(), mut w, block, 0)
+    h
+}
+
+fn hmac_with_states(inner: Vec<u32>, outer: Vec<u32>, data: Vec<u8>) -> Vec<u8> {
+    sha256_state(outer, sha256_state(inner, data, 64), 64)
+}
+
+pub fn hmac_sha256(key: Vec<u8>, data: Vec<u8>) -> Vec<u8> {
+    hmac_with_states(hmac_pad_state(key, 54), hmac_pad_state(key, 92), data)
+}
+
+// ---------- PBKDF2-HMAC-SHA256 (RFC 8018) ----------
+
+pub fn pbkdf2_sha256(password: Vec<u8>, salt: Vec<u8>, iterations: u64, dklen: u64) -> Vec<u8> {
+    // Pad states are absorbed once; each iteration then costs two
+    // compression blocks instead of four.
+    let inner = hmac_pad_state(password, 54)
+    let outer = hmac_pad_state(password, 92)
+    let out = Vec.new<u8>()
+    let block: u64 = 1
+    loop {
+        if out.len() >= dklen { break }
+        let msg = Vec.new<u8>()
+        for b in salt { msg.push(b) }
+        msg.push((block >> 24).to_u8())
+        msg.push((block >> 16).to_u8())
+        msg.push((block >> 8).to_u8())
+        msg.push(block.to_u8())
+        let u = hmac_with_states(inner, outer, msg)
+        let t = Vec.new<u8>()
+        for b in u { t.push(b) }
+        let it: u64 = 1
+        loop {
+            if it >= iterations { break }
+            u = hmac_with_states(inner, outer, u)
+            let j: u64 = 0
+            loop {
+                if j >= 32 { break }
+                t[j] = t[j] ^ u[j]
+                j = j + 1
+            }
+            it = it + 1
+        }
+        for b in t {
+            if out.len() < dklen { out.push(b) }
+        }
+        block = block + 1
+    }
+    out
+}
