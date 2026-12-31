@@ -5,6 +5,90 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## Unreleased
 
+- **Audit hardening.** Session data is capped at 1900 bytes so a
+  maximum-size signed session value always fits the 4096-byte
+  cookie budget verification enforces, and creation refuses any
+  value over that budget. Password verification wipes decoded
+  salt material on every early-return path. Direct KDF entry
+  points (`blake2b`, `argon2`, `scrypt`, `pbkdf2_sha256`)
+  validate parameters before any work, and `valid_url` accepts
+  `http://localhost:8080` while `url_is_public` still refuses
+  it for server-side fetches.
+
+- **Breaking (differential-review security closure).** Passwords
+  are capped at 1024 bytes: empty/over-cap passwords hash to `""`
+  and never verify (never truncated); `password_needs_rehash`
+  mirrors verify's caps so over-cap encodings are not reported
+  current. New `verify_login` (dummy Argon2id work for
+  unknown/damaged/hostile stored hashes, top-up after failed
+  legacy verification), `dummy_encoded_hash`,
+  `kdf_reservation_kib`, and `KdfLimiter` concurrency accounting.
+  Session rotation preserves issued-at and caps expiry at
+  issued-at + 30 days (absolute lifetime); new
+  `verify_session_keys_revoked` denylist hook; degenerate
+  (all-same/short-period) keys and entropy are refused. CSRF now
+  requires a canonical 43-86 char session id and double-submit
+  requires canonical base64url 32-64 byte non-degenerate tokens
+  on both sides. Cookie parser tolerates tab/non-ASCII sibling
+  cookies (target pair stays strict, CR/LF still refused) and
+  cookie Path refuses percent-encoded dot/slash/backslash. CSP
+  refuses `'none'` combined with other sources and
+  `try_set_strict` compares keywords case-insensitively, refuses
+  bare schemes/wildcard hosts, and guards worker/frame/child/
+  object/base-uri/form-action/connect directives. `url_is_public`
+  refuses IPv4-compatible, Teredo, ORCHID, benchmarking,
+  discard, SRv6, and site-local IPv6 forms; new
+  `safe_redirect_path` and `url_origin_allowed`. Username must
+  start/end alphanumeric without consecutive dots;
+  `valid_password` counts characters (12-128, all-whitespace
+  refused). Audit redaction covers JSON-style quoted keys and
+  tab separators, redacts every field, and caps field work
+  before redaction. New `KeyedRateLimiter` and
+  `RateLimiter.retry_after_ms`. Wipe helpers black-box a content
+  checksum. Tests 56/56.
+
+- **Breaking (P2 security): decoder, cookie, CSP, URL/email,
+  header, fetch-metadata, and audit hardening.**
+  Hex/base64/base64url decoders are input-capped before
+  allocation (`*_capped` variants take a tighter bound) and
+  empty input is an `Err` in all three. The cookie builder
+  validates Domain/Path semantics, enforces `__Host-`/`__Secure-`
+  prefix rules case-insensitively, caps the total header at
+  4096 bytes, supports Partitioned (CHIPS), refuses a session
+  `Max-Age` of 0, and gains symmetric `clear_cookie_header`
+  (new `partitioned` field on `CookieOptions`); the parser
+  ignores broken sibling cookies but refuses a duplicate or
+  non-canonical target pair. CSP refuses an empty value for
+  source-list directives, gains elem/attr and reporting
+  directives, `try_set_strict`, `build_checked`, and a total
+  header budget, and `Csp.set` now returns whether the value
+  was accepted. `valid_url` is a structured parse (host labels,
+  canonical IPv4/IPv6, port range, percent-encoding) with new
+  `url_host`/`url_host_allowed`/`url_is_public`/`valid_origin`;
+  `valid_email` requires a dot-atom local part and an
+  alphabetic/punycode TLD (ASCII only). New
+  `valid_header_name`/`header_line` and `security_headers_for`
+  context variants (the `security_headers()` default is
+  unchanged byte-for-byte). New `fetch_metadata_decision`
+  resource-isolation helper. Audit events carry a monotonic
+  sequence number and a SHA-256 hash chain, detail is passed
+  through best-effort `redact_secrets`, and `AuditLog.record`
+  returns `Result`, refusing a zero/far-future `at_unix`.
+
+- **Breaking (P1 security): raw KDF and rate-limiter validation.**
+  `blake2b` (out_len 1..64), `argon2`/`argon2id`/`argon2id_keyed`,
+  `scrypt`, and `pbkdf2_sha256` now return `Result` and validate
+  every parameter against the verification caps (plus output/input
+  length caps and work budgets) before any allocation: no empty-key
+  error signal, no clamped Argon2 memory, no non-power-of-two
+  scrypt output, no zero-iteration PBKDF2. `RateLimiter.new`
+  returns `Result` and refuses NaN/inf/negative/zero/over-ceiling
+  capacity or refill. Audit log fields are length-capped with
+  truncation markers, retained events are ring-capped at 1024,
+  detail is quoted, and `sanitize_log_field` also escapes Unicode
+  line separators, C1 controls, bidi controls, zero-width
+  characters, the BOM, and double quotes.
+
 - Unified crypto primitives: SHA-256, HMAC-SHA256, constant-time
   comparison, and operating-system randomness now have the one
   canonical implementation in `primitives.blood` (standard
@@ -17,7 +101,7 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   injection, malformed encodings) are in the test suite.
 
 - PHC password encodings parse strictly: arbitrary prefixes,
-  duplicate/unknown/missing/reordered parameters, and
+  duplicate/unknown/absent/reordered parameters, and
   non-canonical base64 are refused; `verify_password` enforces a
   strength floor (Argon2id OWASP parameters, scrypt n>=32768 r>=8,
   PBKDF2-HMAC-SHA256 >=600000 iterations, >=32-byte tags) and

@@ -2,10 +2,13 @@
 
 ## Status
 
-blood-security is **unaudited**. It implements published algorithms
-(FIPS 180-4 SHA-256, RFC 2104 HMAC, RFC 7693 BLAKE2b, RFC 8018
-PBKDF2, RFC 7914 scrypt, RFC 9106 Argon2)
-in pure Blood and verifies them against published test vectors.
+blood-security is **unaudited**. SHA-256, HMAC-SHA256,
+constant-time comparison, and operating-system randomness come
+from the one canonical implementation in `primitives.blood` (the
+standard library's); BLAKE2b (RFC 7693), scrypt (RFC 7914), and
+Argon2 (RFC 9106) are implemented in pure Blood from their specs,
+PBKDF2 (RFC 8018) is built on the canonical HMAC, and everything
+is verified against published test vectors and negative vectors.
 Passing test vectors proves the math matches the spec; it does not
 prove the absence of side channels, misuse resistance in every
 deployment, or fitness for a specific regulated use. Do not treat
@@ -16,27 +19,55 @@ this package as a substitute for an independent security audit.
 In scope — defenses this package provides:
 
 - **Offline password cracking** after a database leak: Argon2id
-  (RFC 9106) at OWASP parameters (`m=19456 KiB, t=2, p=1`) by
+  (RFC 9106 algorithm) at OWASP minimum parameters (`m=19456 KiB, t=2, p=1`; not the heavier RFC 9106 recommended profiles) by
   default, per-password 16-byte OS salt, PHC-encoded parameters
   with upgrade detection (`password_needs_rehash`). Stored scrypt
   and PBKDF2-HMAC-SHA256 hashes still verify and are flagged for
   rehash to Argon2id at next login.
 - **Timing attacks** on token, signature, CSRF, and password-hash
-  comparison: constant-time compare with no early exit and length
-  folded into the accumulator.
+  comparison: every secret comparison goes through the one
+  constant-time comparison in `primitives.blood`.
 - **Token forgery and tampering**: canonical v1 session values with
   cookie-name-bound, domain-separated HMAC-SHA256; any modification,
   wrong key, wrong cookie name, or expiry is rejected, and the MAC
   is checked in constant time before any payload field is trusted.
 - **Session fixation / long-lived tokens**: mandatory expiry,
-  32-byte minimum keys, bounded entropy/TTL, key rotation across up
-  to eight keys, and re-issue with a fresh session id on rotation.
+  32-byte minimum keys (degenerate/periodic key or entropy material
+  refused), bounded entropy/TTL, key rotation across up to eight
+  keys, and re-issue with a fresh session id on rotation. Rotation
+  preserves the original issued-at and caps expiry at issued-at +
+  30 days, so refreshing cannot extend a session's absolute
+  lifetime. Values are stateless: revocation is the caller's
+  denylist checked via `verify_session_keys_revoked` (logout,
+  password change, compromise), without which a value stays valid
+  until expiry.
 - **CSRF**: synchronizer token bound to the session id via
   domain-separated HMAC with its own expiry, verified in constant
   time with a plain-bool result, plus a double-submit comparison.
-- **Credential stuffing / brute force**: token-bucket rate limiter
-  (deploy it per account and per IP; the package provides the
-  mechanism, placement is yours).
+  `fetch_metadata_decision` adds a resource-isolation second
+  layer (cross-site and same-site state-changing requests are
+  denied; absent, duplicate, or unrecognised Fetch Metadata
+  headers are Unknown and must fall back to the token, never to
+  Allow), and `valid_origin` exact-matches an Origin allowlist
+  for API routes.
+- **Account enumeration / KDF denial of service**: `verify_login`
+  runs one Argon2id-default dummy KDF when the account is unknown
+  or the stored hash is damaged/hostile/out-of-policy, and tops up
+  failed legacy verifications, so KDF work does not reveal account
+  existence (the caller still owes a generic response and
+  existence-blind rate limiting). `KdfLimiter` with
+  `kdf_reservation_kib` bounds concurrent KDF memory; queueing and
+  the Busy response belong to the caller's server. Passwords are
+  capped at 1024 bytes, empty/over-cap refused before any KDF work
+  and never truncated.
+- **Credential stuffing / brute force**: token-bucket rate limiter,
+  including a capped per-key limiter and `retry_after_ms` (deploy
+  it per account and per IP; the package provides the mechanism,
+  placement is yours). Construction validates the
+  config: NaN, infinite, negative, zero, or over-ceiling capacity
+  or refill is refused, so a misparsed config cannot silently
+  disable the limiter or lock it shut; a backwards clock grants
+  no tokens.
 - **XSS and clickjacking surface**: HTML escaping, strict CSP
   (`default-src 'none'`), `X-Frame-Options: DENY`,
   `frame-ancestors 'none'`, nosniff, no-referrer, Permissions-Policy,
@@ -49,7 +80,9 @@ In scope — defenses this package provides:
   `m * t <= 1048576`, version 19 only; for scrypt, `n` must be a
   power of two and `128 * n * r * p <= 256 MiB`; PBKDF2 is
   capped at 2,000,000 iterations; encoded strings over 1024
-  characters are rejected);
+  characters are rejected). The direct `argon2`/`scrypt`/
+  `pbkdf2_sha256`/`blake2b` primitives enforce the same caps and
+  return `Err` on invalid parameters before any allocation;
   validation helpers are fail-closed with length caps.
 - **Memory wiping (best effort)**: heap buffers this package
   owns — Argon2 memory/scratch, scrypt ROMix buffers, derived
@@ -58,12 +91,55 @@ In scope — defenses this package provides:
   Caller copies, the original password string, registers, stack
   slots, and swapped pages are outside its reach.
 - **Header/log injection**: cookie names/values that could inject
-  attributes or split the header are refused outright; CSP
-  directive/value and audit-log fields are flattened of `;`, CR,
-  and LF so they cannot inject directives, headers, or forged log
-  lines.
+  attributes or split the header are refused outright, as are
+  semantically invalid Domain/Path attributes, case-variant
+  `__Host-`/`__Secure-` prefixes that miss the prefix rules, and
+  a Set-Cookie line over the browser size limit; the cookie
+  parser refuses a duplicate or non-canonical target pair while
+  ignoring broken sibling cookies, so cookie tossing can neither
+  shadow the session nor deny its parsing. Header names from
+  input must pass `valid_header_name` (RFC 9110 token) before
+  `header_line` will emit them. CSP overrides validate the
+  directive against an allowlist and the value as a safe header
+  value with no `;`, comma, or backslash, refuse an empty value
+  for source-list directives and any policy over the header
+  budget (`Csp.try_set` fails closed, leaving the stricter value
+  in place; `Csp.try_set_strict` also refuses `*`,
+  `unsafe-*` sources in any letter case, bare schemes, and
+  wildcard hosts on guarded directives; `'none'` combined with
+  other sources is refused everywhere); audit-log fields are
+  length-capped and escaped so CR/LF, other controls, DEL,
+  terminal escapes, Unicode line separators, and bidi controls
+  cannot forge log lines or reorder text, the detail field is
+  quoted so it cannot spoof following fields, and retained
+  events are ring-capped so attacker-controlled fields cannot
+  grow memory without bound.
+- **Open redirect / SSRF helpers**: `valid_url` is a structured
+  parse (host labels, canonical IPv4/IPv6 literals, port
+  1-65535, percent-encoding, no userinfo), `url_host_allowed`
+  exact-matches a redirect host allowlist over https, and
+  `url_is_public` refuses loopback/private/link-local/CGNAT/
+  documentation/reserved literal hosts (including IPv4-mapped and
+  IPv4-compatible IPv6, Teredo, and ORCHID forms) before a
+  server-side fetch; `safe_redirect_path` refuses authority,
+  backslash, dot-segment, and percent-encoded separator tricks,
+  and `url_origin_allowed` exact-matches scheme/host/port. It judges the literal host
+  only: DNS rebinding is the fetcher's to close by validating
+  and pinning the resolved address.
+- **Decoder bounds**: hex/base64/base64url decoding is
+  input-capped before allocation (`*_capped` variants take a
+  tighter bound) and empty input is an error in all three, so an
+  empty salt or tag never decodes successfully.
 - **Auditability**: structured audit events with a caller-forwarded
-  sink line; the API takes no secret material as event detail.
+  sink line, a monotonic sequence number, and a SHA-256 hash
+  chain over the retained window (`AuditLog.verify_chain`);
+  `record` refuses a zero or far-future `at_unix`. The detail
+  field passes through best-effort `redact_secrets` (secret-bearing
+  keys, Bearer/Basic credentials, JWT shapes, URL userinfo), but
+  a bare secret with no key or shape is not recognised: callers
+  must still keep secret material out of detail, and pin
+  `AuditLog.last_chain` outside the log for tamper evidence
+  against a full rewrite.
 
 Out of scope — your deployment still owns:
 
@@ -80,8 +156,9 @@ Out of scope — your deployment still owns:
 - Hardware side channels beyond algorithmic constant-time compare
   (cache, power, speculative execution) and cycle-exact timing.
 - Blood language/runtime itself, which is pre-alpha; upstream
-  cryptography and TLS are unaudited. This package does not depend
-  on upstream crypto primitives.
+  cryptography and TLS are unaudited. SHA-256, HMAC-SHA256,
+  constant-time comparison, and randomness are upstream
+  primitives, reached only through `primitives.blood`.
 
 ## Design rules
 

@@ -249,9 +249,41 @@ fn words_to_le_bytes(ws: Vec<u32>) -> Vec<u8> {
     out
 }
 
-// scrypt KDF. n must be a power of two greater than 1.
-pub fn scrypt(password: Vec<u8>, salt: Vec<u8>, n: u64, r: u64, p: u64, dklen: u64) -> Vec<u8> {
-    let b = pbkdf2_sha256(password, salt, 1, p * 128 * r)
+// scrypt KDF (RFC 7914). Parameters are validated before any
+// allocation: n must be a power of two greater than 1, r and p
+// in range, and the n*r*p product inside the same budget the
+// password-verification path uses. Invalid parameters are an
+// Err -- never a modulo-by-zero, an underflow, a non-standard
+// output for non-power-of-two n, or a multi-gigabyte allocation.
+// (The strength floor for stored password hashes -- n >= 32768,
+// r >= 8 -- lives in verify_password; this primitive also serves
+// the small RFC 7914 test vectors.)
+pub fn scrypt(password: Vec<u8>, salt: Vec<u8>, n: u64, r: u64, p: u64, dklen: u64) -> Result<Vec<u8>, str> {
+    if n < 2 || n > MAX_SCRYPT_N || (n & (n - 1)) != 0 {
+        return .Err("scrypt n must be a power of two in range")
+    }
+    if r < 1 || r > MAX_SCRYPT_R {
+        return .Err("scrypt r out of range")
+    }
+    if p < 1 || p > MAX_SCRYPT_P {
+        return .Err("scrypt p out of range")
+    }
+    // r * p <= 512 here, so the division form of the product cap
+    // cannot overflow; every later product (p * 128 * r, n * 32 * r)
+    // is bounded by these checks.
+    if n > MAX_SCRYPT_PRODUCT / (r * p) {
+        return .Err("scrypt n*r*p budget exceeded")
+    }
+    if dklen < 1 || dklen > MAX_SCRYPT_DKLEN {
+        return .Err("scrypt dklen out of range")
+    }
+    if password.len() > MAX_KDF_INPUT_BYTES || salt.len() > MAX_KDF_INPUT_BYTES {
+        return .Err("scrypt input too long")
+    }
+    let b = match pbkdf2_sha256(password, salt, 1, p * 128 * r) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
     let words = le_bytes_to_words(b)
     let chunk_words = 32 * r
     let out_words = Vec.with_capacity<u32>(p * chunk_words)
@@ -322,8 +354,12 @@ fn b64_std_val(b: u8) -> i64 {
 }
 
 // Strict unpadded standard base64, as used by the PHC string
-// format. Padding and foreign alphabets are rejected.
-pub fn b64_decode(s: str) -> Result<Vec<u8>, str> {
+// format. Padding and foreign alphabets are rejected, empty
+// input is an Err (an empty salt/tag never decodes "fine"), and
+// the input cap is checked before any output is allocated.
+pub fn b64_decode_capped(s: str, max_input_len: u64) -> Result<Vec<u8>, str> {
+    if s.is_empty() { return .Err("empty base64") }
+    if s.len() > max_input_len { return .Err("base64 input too long") }
     if s.len() % 4 == 1 { return .Err("invalid base64 length") }
     let out = Vec.new<u8>()
     let acc: u64 = 0
@@ -345,6 +381,10 @@ pub fn b64_decode(s: str) -> Result<Vec<u8>, str> {
     .Ok(out)
 }
 
+pub fn b64_decode(s: str) -> Result<Vec<u8>, str> {
+    b64_decode_capped(s, MAX_DECODER_INPUT_BYTES)
+}
+
 pub const DEFAULT_ARGON2_MEMORY_KIB: u64 = 19456
 pub const DEFAULT_ARGON2_TIME_COST: u64 = 2
 pub const DEFAULT_ARGON2_LANES: u64 = 1
@@ -353,27 +393,57 @@ pub const DEFAULT_SCRYPT_N: u64 = 32768
 pub const DEFAULT_SCRYPT_R: u64 = 8
 pub const DEFAULT_SCRYPT_P: u64 = 1
 
-// Verification budgets: encoded hashes naming parameters above
-// these caps are rejected before any KDF work runs, so a hostile
-// stored value cannot turn login into a denial of service. The
-// direct argon2/scrypt/pbkdf2 primitives take caller-chosen
-// parameters and are not capped; verify_password is the capped path.
+// KDF budgets: encoded hashes naming parameters above these caps
+// are rejected before any KDF work runs, so a hostile stored
+// value cannot turn login into a denial of service -- and the
+// direct argon2/scrypt/pbkdf2 primitives enforce the same caps
+// and return Err on invalid parameters, so no caller path can
+// reach an uncapped allocation, a clamped parameter, or an
+// empty-key error signal.
 pub const MAX_ARGON2_MEMORY_KIB: u64 = 262144
 pub const MAX_ARGON2_TIME_COST: u64 = 10
 pub const MAX_ARGON2_LANES: u64 = 16
 pub const MAX_ARGON2_MEMORY_TIME: u64 = 1048576
+pub const MAX_ARGON2_OUT_LEN: u64 = 1024
 pub const MAX_SCRYPT_N: u64 = 1048576
 pub const MAX_SCRYPT_R: u64 = 32
 pub const MAX_SCRYPT_P: u64 = 16
 pub const MAX_SCRYPT_PRODUCT: u64 = 2097152
+pub const MAX_SCRYPT_DKLEN: u64 = 1024
 pub const MAX_PBKDF2_ITERATIONS: u64 = 2000000
+// Covers scrypt's internal PBKDF2 expansion (p * 128 * r at the
+// r/p caps is exactly 65536); MAX_PBKDF2_WORK separately budgets
+// iterations * 32-byte output blocks.
+pub const MAX_PBKDF2_DKLEN: u64 = 65536
+pub const MAX_PBKDF2_WORK: u64 = 4194304
+// Password/salt/secret/associated-data length cap for every raw
+// KDF: bounds HMAC/H0 input work and keeps every length encoding
+// far from u32 truncation.
+pub const MAX_KDF_INPUT_BYTES: u64 = 1048576
 pub const MAX_ENCODED_HASH_BYTES: u64 = 1024
+// Password length policy for the password layer (the raw KDFs
+// keep their larger input cap for test vectors / key derivation):
+// an empty password is never hashed, and a password over this
+// many bytes is refused before any copy or KDF work -- never
+// truncated, so two distinct long passwords cannot collide by
+// sharing a prefix. 1024 bytes is far above any real passphrase.
+pub const MAX_PASSWORD_BYTES: u64 = 1024
 
 // Hash a password with Argon2id at the preferred parameters.
 pub fn hash_password_argon2id(password: str) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    // Empty / over-cap password: fail closed with "" (never
+    // verifies) before drawing salt or copying the password.
+    if password.is_empty() || password.len() > MAX_PASSWORD_BYTES { return "" }
     let salt = random_bytes(16)?
     let pw = bytes_of(password)
-    let dk = argon2id(pw, salt, DEFAULT_ARGON2_TIME_COST, DEFAULT_ARGON2_MEMORY_KIB, DEFAULT_ARGON2_LANES, 32)
+    // The default parameters are inside every cap; an Err here
+    // (e.g. a password over MAX_KDF_INPUT_BYTES) fails closed with
+    // an empty string, which never verifies, instead of encoding
+    // a weak or empty tag.
+    let dk = match argon2id(pw, salt, DEFAULT_ARGON2_TIME_COST, DEFAULT_ARGON2_MEMORY_KIB, DEFAULT_ARGON2_LANES, 32) {
+        .Ok(v) => v,
+        .Err(_) => { wipe_bytes(mut pw); return "" }
+    }
     wipe_bytes(mut pw)
     let encoded = "$$argon2id$$v=19$$m=${DEFAULT_ARGON2_MEMORY_KIB},t=${DEFAULT_ARGON2_TIME_COST},p=${DEFAULT_ARGON2_LANES}$$${b64_encode(salt)}$$${b64_encode(dk)}"
     wipe_bytes(mut dk)
@@ -389,9 +459,13 @@ pub fn hash_password(password: str) -> str needs { std.sys.Random } fails { std.
 
 // Format: $scrypt$n=32768,r=8,p=1$<salt b64url>$<hash b64url>
 pub fn hash_password_scrypt(password: str) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    if password.is_empty() || password.len() > MAX_PASSWORD_BYTES { return "" }
     let salt = random_bytes(16)?
     let pw = bytes_of(password)
-    let dk = scrypt(pw, salt, DEFAULT_SCRYPT_N, DEFAULT_SCRYPT_R, DEFAULT_SCRYPT_P, 32)
+    let dk = match scrypt(pw, salt, DEFAULT_SCRYPT_N, DEFAULT_SCRYPT_R, DEFAULT_SCRYPT_P, 32) {
+        .Ok(v) => v,
+        .Err(_) => { wipe_bytes(mut pw); return "" }
+    }
     wipe_bytes(mut pw)
     let encoded = "$$scrypt$$n=${DEFAULT_SCRYPT_N},r=${DEFAULT_SCRYPT_R},p=${DEFAULT_SCRYPT_P}$$${b64url_encode(salt)}$$${b64url_encode(dk)}"
     wipe_bytes(mut dk)
@@ -399,9 +473,13 @@ pub fn hash_password_scrypt(password: str) -> str needs { std.sys.Random } fails
 }
 
 pub fn hash_password_pbkdf2(password: str) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    if password.is_empty() || password.len() > MAX_PASSWORD_BYTES { return "" }
     let salt = random_bytes(16)?
     let pw = bytes_of(password)
-    let dk = pbkdf2_sha256(pw, salt, DEFAULT_PBKDF2_ITERATIONS, 32)
+    let dk = match pbkdf2_sha256(pw, salt, DEFAULT_PBKDF2_ITERATIONS, 32) {
+        .Ok(v) => v,
+        .Err(_) => { wipe_bytes(mut pw); return "" }
+    }
     wipe_bytes(mut pw)
     let encoded = "$$pbkdf2-sha256$$i=${DEFAULT_PBKDF2_ITERATIONS}$$${b64url_encode(salt)}$$${b64url_encode(dk)}"
     wipe_bytes(mut dk)
@@ -430,7 +508,7 @@ fn parse_param(params: str, key: str) -> u64 {
 }
 
 // Strict PHC parameter list: exactly the expected keys, in order,
-// each once, canonical decimal. Unknown, duplicate, missing, or
+// each once, canonical decimal. Unknown, duplicate, absent, or
 // reordered parameters are refused instead of ignored/defaulted.
 fn phc_params_ok(params: str, keys: Vec<str>) -> bool {
     let parts = params.split(",")
@@ -452,46 +530,71 @@ fn phc_params_ok(params: str, keys: Vec<str>) -> bool {
 // memory, passes, lanes, and total Argon2 work (m * t), so a
 // tampered database row cannot turn login into a denial of
 // service. Comparison is constant-time.
-pub fn verify_password(password: str, encoded: str) -> bool {
-    if encoded.len() > MAX_ENCODED_HASH_BYTES { return false }
+// Outcome codes for verify_login's dummy-work decision:
+// 0 = refused before any KDF work, 1 = match,
+// 2 = Argon2id ran and did not match, 3 = legacy KDF ran and
+// did not match (faster than the Argon2id default, so
+// verify_login tops it up with dummy work).
+priv fn verify_password_outcome(password: str, encoded: str) -> u64 {
+    if password.is_empty() || password.len() > MAX_PASSWORD_BYTES { return 0 }
+    if encoded.len() > MAX_ENCODED_HASH_BYTES { return 0 }
     let parts = encoded.split("$")
     if parts.len() == 6 && parts[1] == "argon2id" {
         // ["", "argon2id", "v=19", "m=..,t=..,p=..", salt, hash]
-        if !parts[0].is_empty() { return false }
-        if parts[2] != "v=19" { return false }
-        if !phc_params_ok(parts[3], ["m", "t", "p"]) { return false }
+        if !parts[0].is_empty() { return 0 }
+        if parts[2] != "v=19" { return 0 }
+        if !phc_params_ok(parts[3], ["m", "t", "p"]) { return 0 }
         let m = parse_param(parts[3], "m")
         let t = parse_param(parts[3], "t")
         let p = parse_param(parts[3], "p")
-        if p < 1 || p > MAX_ARGON2_LANES || t < 1 || t > MAX_ARGON2_TIME_COST { return false }
-        if m < 8 * p || m > MAX_ARGON2_MEMORY_KIB || m * t > MAX_ARGON2_MEMORY_TIME { return false }
+        if p < 1 || p > MAX_ARGON2_LANES || t < 1 || t > MAX_ARGON2_TIME_COST { return 0 }
+        if m < 8 * p || m > MAX_ARGON2_MEMORY_KIB || m * t > MAX_ARGON2_MEMORY_TIME { return 0 }
         // Strength floor (OWASP): m=19456,t=2 or m=47104,t=1.
-        if !((m >= 19456 && t >= 2) || (m >= 47104 && t >= 1)) { return false }
-        let salt = match b64_decode(parts[4]) { .Ok(v) => v, .Err(_) => return false }
-        let expected = match b64_decode(parts[5]) { .Ok(v) => v, .Err(_) => return false }
-        if salt.len() < 8 || salt.len() > 64 { return false }
-        if b64_encode(salt) != parts[4] || b64_encode(expected) != parts[5] { return false }
-        if expected.len() < 32 || expected.len() > 64 { return false }
+        if !((m >= 19456 && t >= 2) || (m >= 47104 && t >= 1)) { return 0 }
+        let salt = match b64_decode_capped(parts[4], 128) { .Ok(v) => v, .Err(_) => return 0 }
+        let expected = match b64_decode_capped(parts[5], 128) {
+            .Ok(v) => v,
+            .Err(_) => { wipe_bytes(mut salt); return 0 },
+        }
+        if salt.len() < 8 || salt.len() > 64
+            || b64_encode(salt) != parts[4] || b64_encode(expected) != parts[5]
+            || expected.len() < 32 || expected.len() > 64 {
+            wipe_bytes(mut salt)
+            wipe_bytes(mut expected)
+            return 0
+        }
         let pw = bytes_of(password)
-        let dk = argon2id(pw, salt, t, m, p, expected.len())
+        let dk = match argon2id(pw, salt, t, m, p, expected.len()) {
+            .Ok(v) => v,
+            .Err(_) => { wipe_bytes(mut pw); wipe_bytes(mut salt); wipe_bytes(mut expected); return 0 }
+        }
         wipe_bytes(mut pw)
+        wipe_bytes(mut salt)
         let ok = constant_time_eq(dk, expected)
         wipe_bytes(mut dk)
         wipe_bytes(mut expected)
-        return ok
+        if ok { return 1 }
+        return 2
     }
     // ["", algo, params, salt, hash]
-    if parts.len() != 5 || !parts[0].is_empty() { return false }
-    let salt_r = b64url_decode(parts[3])
-    let hash_r = b64url_decode(parts[4])
-    let salt = match salt_r { .Ok(v) => v, .Err(_) => return false }
-    let expected = match hash_r { .Ok(v) => v, .Err(_) => return false }
-    if salt.len() < 16 || salt.len() > 64 { return false }
-    if b64url_encode(salt) != parts[3] || b64url_encode(expected) != parts[4] { return false }
-    if expected.len() < 32 || expected.len() > 64 { return false }
+    if parts.len() != 5 || !parts[0].is_empty() { return 0 }
+    let salt_r = b64url_decode_capped(parts[3], 128)
+    let hash_r = b64url_decode_capped(parts[4], 128)
+    let salt = match salt_r { .Ok(v) => v, .Err(_) => return 0 }
+    let expected = match hash_r {
+        .Ok(v) => v,
+        .Err(_) => { wipe_bytes(mut salt); return 0 },
+    }
+    if salt.len() < 16 || salt.len() > 64
+        || b64url_encode(salt) != parts[3] || b64url_encode(expected) != parts[4]
+        || expected.len() < 32 || expected.len() > 64 {
+        wipe_bytes(mut salt)
+        wipe_bytes(mut expected)
+        return 0
+    }
     let pw = bytes_of(password)
-    let dk = if parts[1] == "scrypt" {
-        if !phc_params_ok(parts[2], ["n", "r", "p"]) { wipe_bytes(mut pw); return false }
+    let dk_r = if parts[1] == "scrypt" {
+        if !phc_params_ok(parts[2], ["n", "r", "p"]) { wipe_bytes(mut pw); wipe_bytes(mut salt); wipe_bytes(mut expected); return 0 }
         let n = parse_param(parts[2], "n")
         let r = parse_param(parts[2], "r")
         let p = parse_param(parts[2], "p")
@@ -499,24 +602,194 @@ pub fn verify_password(password: str, encoded: str) -> bool {
         // bounds ROMix memory at 128 * n * r * p <= 256 MiB, so
         // individually-plausible parameters cannot combine into
         // a multi-gigabyte allocation.
-        if n < 32768 || n > MAX_SCRYPT_N || (n & (n - 1)) != 0 || r < 8 || r > MAX_SCRYPT_R || p < 1 || p > MAX_SCRYPT_P { return false }
-        if n * r * p > MAX_SCRYPT_PRODUCT { return false }
+        if n < 32768 || n > MAX_SCRYPT_N || (n & (n - 1)) != 0 || r < 8 || r > MAX_SCRYPT_R || p < 1 || p > MAX_SCRYPT_P { wipe_bytes(mut pw); wipe_bytes(mut salt); wipe_bytes(mut expected); return 0 }
+        if n * r * p > MAX_SCRYPT_PRODUCT { wipe_bytes(mut pw); wipe_bytes(mut salt); wipe_bytes(mut expected); return 0 }
         scrypt(pw, salt, n, r, p, expected.len())
     } else if parts[1] == "pbkdf2-sha256" {
-        if !phc_params_ok(parts[2], ["i"]) { wipe_bytes(mut pw); return false }
+        if !phc_params_ok(parts[2], ["i"]) { wipe_bytes(mut pw); wipe_bytes(mut salt); wipe_bytes(mut expected); return 0 }
         let it = parse_param(parts[2], "i")
-        if it < 600000 || it > MAX_PBKDF2_ITERATIONS { return false }
+        if it < 600000 || it > MAX_PBKDF2_ITERATIONS { wipe_bytes(mut pw); wipe_bytes(mut salt); wipe_bytes(mut expected); return 0 }
         pbkdf2_sha256(pw, salt, it, expected.len())
     } else {
         wipe_bytes(mut pw)
-        return false
+        wipe_bytes(mut salt)
+        wipe_bytes(mut expected)
+        return 0
+    }
+    let dk = match dk_r {
+        .Ok(v) => v,
+        .Err(_) => { wipe_bytes(mut pw); wipe_bytes(mut salt); wipe_bytes(mut expected); return 0 }
     }
     wipe_bytes(mut pw)
+    wipe_bytes(mut salt)
     let ok = constant_time_eq(dk, expected)
     wipe_bytes(mut dk)
     wipe_bytes(mut expected)
-    ok
+    if ok { return 1 }
+    3
 }
+
+
+pub fn verify_password(password: str, encoded: str) -> bool {
+    verify_password_outcome(password, encoded) == 1
+}
+
+// A syntactically current Argon2id encoding at the default
+// parameters with a fixed salt and an all-zero tag, for dummy
+// verification. It is public, not a secret: no password is
+// expected to match it, and verify_login discards the result.
+pub fn dummy_encoded_hash() -> str {
+    "$$argon2id$$v=19$$m=${DEFAULT_ARGON2_MEMORY_KIB},t=${DEFAULT_ARGON2_TIME_COST},p=${DEFAULT_ARGON2_LANES}$$AAAAAAAAAAAAAAAAAAAAAA$$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+}
+
+// One Argon2id-default unit of work against the dummy salt/tag.
+// The password is capped at MAX_PASSWORD_BYTES for this dummy
+// input only (the real verification above already refused an
+// over-cap password outright; nothing is truncated into a match).
+priv fn dummy_kdf_work(password: str) {
+    let capped = if password.len() > MAX_PASSWORD_BYTES {
+        password[0..MAX_PASSWORD_BYTES].clone()
+    } else if password.is_empty() {
+        "dummy-password".clone()
+    } else {
+        password.clone()
+    }
+    let pw = bytes_of(capped)
+    let salt = Vec.filled<u8>(16, 0)
+    let expected = Vec.filled<u8>(32, 0)
+    let dk = match argon2id(pw, salt, DEFAULT_ARGON2_TIME_COST,
+            DEFAULT_ARGON2_MEMORY_KIB, DEFAULT_ARGON2_LANES, 32) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<u8>(),
+    }
+    wipe_bytes(mut pw)
+    wipe_bytes(mut salt)
+    let _matched = constant_time_eq(dk, expected)
+    wipe_bytes(mut dk)
+    wipe_bytes(mut expected)
+}
+
+// Login-path verification with anti-enumeration dummy work.
+// Pass "" (or any malformed value) as encoded when the account
+// does not exist: exactly one Argon2id-default dummy KDF runs
+// and the result is false, so response work does not reveal
+// whether the account exists, whether the stored hash is
+// damaged/hostile, or whether the password was out of policy.
+// A failed legacy (scrypt/PBKDF2) verification is topped up
+// with the same dummy work, since it can finish far faster
+// than the Argon2id default. A successful verification runs no
+// dummy (login success is observable anyway; rehash then).
+// This equalises KDF work only -- the caller still owes a
+// generic error response and existence-blind rate limiting.
+pub fn verify_login(password: str, encoded: str) -> bool {
+    let outcome = verify_password_outcome(password, encoded)
+    if outcome == 0 || outcome == 3 {
+        dummy_kdf_work(password)
+    }
+    outcome == 1
+}
+
+// Memory reservation (KiB) for the KDF work verify_login will
+// do for this encoded value, for use with KdfLimiter: the
+// Argon2 memory (plus a quarter for scratch/allocator slack),
+// the scrypt ROMix footprint (plus half), a flat slot for
+// PBKDF2, and the dummy reservation for anything refused
+// before KDF work. Sequential dummy top-up peaks at the larger
+// of the two, hence the max() for legacy formats.
+pub fn kdf_reservation_kib(encoded: str) -> u64 {
+    let dummy = DEFAULT_ARGON2_MEMORY_KIB + DEFAULT_ARGON2_MEMORY_KIB / 4 + 1024
+    if encoded.len() > MAX_ENCODED_HASH_BYTES { return dummy }
+    let parts = encoded.split("$")
+    if parts.len() == 6 && parts[0].is_empty() && parts[1] == "argon2id"
+        && parts[2] == "v=19" && phc_params_ok(parts[3], ["m", "t", "p"]) {
+        let m = parse_param(parts[3], "m")
+        let t = parse_param(parts[3], "t")
+        let p = parse_param(parts[3], "p")
+        if p < 1 || p > MAX_ARGON2_LANES || t < 1 || t > MAX_ARGON2_TIME_COST
+            || m < 8 * p || m > MAX_ARGON2_MEMORY_KIB
+            || m > MAX_ARGON2_MEMORY_TIME / t
+            || !((m >= 19456 && t >= 2) || (m >= 47104 && t >= 1)) {
+            return dummy
+        }
+        return m + m / 4 + 1024
+    }
+    if parts.len() == 5 && parts[0].is_empty() && parts[1] == "scrypt"
+        && phc_params_ok(parts[2], ["n", "r", "p"]) {
+        let n = parse_param(parts[2], "n")
+        let r = parse_param(parts[2], "r")
+        let p = parse_param(parts[2], "p")
+        if n < 32768 || n > MAX_SCRYPT_N || (n & (n - 1)) != 0
+            || r < 8 || r > MAX_SCRYPT_R || p < 1 || p > MAX_SCRYPT_P
+            || n > MAX_SCRYPT_PRODUCT / (r * p) {
+            return dummy
+        }
+        // ROMix V is 128*n*r bytes = n*r/8 KiB; chunks run
+        // sequentially, so p costs time, not peak memory.
+        let romix_kib = n * r / 8
+        let reservation = romix_kib + romix_kib / 2 + 1024
+        if reservation > dummy { return reservation }
+        return dummy
+    }
+    if parts.len() == 5 && parts[0].is_empty() && parts[1] == "pbkdf2-sha256"
+        && phc_params_ok(parts[2], ["i"]) {
+        let it = parse_param(parts[2], "i")
+        if it < 600000 || it > MAX_PBKDF2_ITERATIONS { return dummy }
+        return dummy
+    }
+    dummy
+}
+
+// Pure accounting limiter for KDF concurrency: a per-hash cap
+// alone still lets N simultaneous logins allocate N times the
+// cap. Reserve kdf_reservation_kib(encoded) before verify_login
+// and release the same amount after, on every path. This is
+// accounting only -- queueing, timeouts, and the Busy response
+// (429/503 + Retry-After) belong to the caller's server, which
+// owns the async runtime. A reservation larger than the whole
+// budget is always refused: raise the budget deliberately for
+// deployments that accept such hashes, never bypass it.
+pub struct KdfLimiter {
+    budget_kib: u64
+    max_parallel: u64
+    in_use_kib: u64
+    active: u64
+}
+
+pub fn KdfLimiter.new(budget_kib: u64, max_parallel: u64) -> Result<KdfLimiter, str> {
+    if budget_kib < 1024 || budget_kib > 16777216 {
+        return .Err("kdf limiter budget out of range")
+    }
+    if max_parallel < 1 || max_parallel > 1024 {
+        return .Err("kdf limiter parallelism out of range")
+    }
+    .Ok(KdfLimiter {
+        budget_kib: budget_kib,
+        max_parallel: max_parallel,
+        in_use_kib: 0,
+        active: 0,
+    })
+}
+
+pub fn KdfLimiter.try_acquire(mut limiter: KdfLimiter, reservation_kib: u64) -> bool {
+    if reservation_kib == 0 || reservation_kib > limiter.budget_kib { return false }
+    if limiter.active >= limiter.max_parallel { return false }
+    if reservation_kib > limiter.budget_kib - limiter.in_use_kib { return false }
+    limiter.in_use_kib = limiter.in_use_kib + reservation_kib
+    limiter.active = limiter.active + 1
+    true
+}
+
+pub fn KdfLimiter.release(mut limiter: KdfLimiter, reservation_kib: u64) {
+    if reservation_kib >= limiter.in_use_kib {
+        limiter.in_use_kib = 0
+    } else {
+        limiter.in_use_kib = limiter.in_use_kib - reservation_kib
+    }
+    if limiter.active > 0 { limiter.active = limiter.active - 1 }
+}
+
+pub fn KdfLimiter.in_use_kib(limiter: KdfLimiter) -> u64 { limiter.in_use_kib }
+pub fn KdfLimiter.active(limiter: KdfLimiter) -> u64 { limiter.active }
 
 // True when the stored hash should be replaced at next login:
 // any non-Argon2id format, an older Argon2 version, parameters
@@ -530,13 +803,20 @@ pub fn password_needs_rehash(encoded: str) -> bool {
     if parts.len() != 6 || !parts[0].is_empty() || parts[1] != "argon2id" { return true }
     if parts[2] != "v=19" { return true }
     if !phc_params_ok(parts[3], ["m", "t", "p"]) { return true }
-    if parse_param(parts[3], "m") < DEFAULT_ARGON2_MEMORY_KIB { return true }
-    if parse_param(parts[3], "t") < DEFAULT_ARGON2_TIME_COST { return true }
-    if parse_param(parts[3], "p") < DEFAULT_ARGON2_LANES { return true }
-    let salt = match b64_decode(parts[4]) { .Ok(v) => v, .Err(_) => return true }
-    if salt.len() < 16 || b64_encode(salt) != parts[4] { return true }
-    match b64_decode(parts[5]) {
-        .Ok(v) => v.len() < 32 || b64_encode(v) != parts[5],
+    let m = parse_param(parts[3], "m")
+    let t = parse_param(parts[3], "t")
+    let p = parse_param(parts[3], "p")
+    // Mirror verify_password's caps exactly: a value verify
+    // refuses (over-cap memory/time/lanes or work product) must
+    // never be reported as current just for being large.
+    if m < DEFAULT_ARGON2_MEMORY_KIB || m > MAX_ARGON2_MEMORY_KIB { return true }
+    if t < DEFAULT_ARGON2_TIME_COST || t > MAX_ARGON2_TIME_COST { return true }
+    if p < DEFAULT_ARGON2_LANES || p > MAX_ARGON2_LANES { return true }
+    if m < 8 * p || m > MAX_ARGON2_MEMORY_TIME / t { return true }
+    let salt = match b64_decode_capped(parts[4], 128) { .Ok(v) => v, .Err(_) => return true }
+    if salt.len() < 16 || salt.len() > 64 || b64_encode(salt) != parts[4] { return true }
+    match b64_decode_capped(parts[5], 128) {
+        .Ok(v) => v.len() < 32 || v.len() > 64 || b64_encode(v) != parts[5],
         .Err(_) => true,
     }
 }
@@ -573,23 +853,41 @@ priv fn has_space_or_control(s: str) -> bool {
     s.contains(" ") || has_control(s)
 }
 
+// Degenerate material: all one byte, or a short period (<= 8
+// bytes) repeated -- the shapes a placeholder secret, a stuck
+// RNG, or "abababab..." test entropy actually take. Real OS
+// randomness or a generated key essentially never looks like
+// this; this is a misconfiguration tripwire, not an entropy
+// proof.
+priv fn degenerate_bytes(bs: Vec<u8>) -> bool {
+    if bs.is_empty() { return true }
+    let period: u64 = 1
+    loop {
+        if period > 8 || period >= bs.len() { break }
+        let repeats = true
+        let i: u64 = period
+        loop {
+            if i >= bs.len() { break }
+            if bs[i] != bs[i % period] { repeats = false; break }
+            i = i + 1
+        }
+        if repeats { return true }
+        period = period + 1
+    }
+    false
+}
+
 priv fn entropy_error(entropy: Vec<u8>, min_bytes: u64) -> str {
     if entropy.len() < min_bytes { return "entropy is too short" }
     if entropy.len() > 128 { return "entropy is too long" }
-    let all_same = true
-    let i: u64 = 1
-    loop {
-        if i >= entropy.len() { break }
-        if entropy[i] != entropy[0] { all_same = false }
-        i = i + 1
-    }
-    if all_same { return "entropy looks degenerate" }
+    if degenerate_bytes(entropy) { return "entropy looks degenerate" }
     ""
 }
 
 priv fn key_error(key: Vec<u8>) -> str {
     if key.len() < 32 { return "key must be at least 32 bytes" }
     if key.len() > 512 { return "key is too long" }
+    if degenerate_bytes(key) { return "key looks degenerate" }
     ""
 }
 
@@ -656,29 +954,44 @@ priv fn session_mac(key: Vec<u8>, cookie_name: str, payload_b64: str) -> Vec<u8>
     hmac_sha256(key, bytes_of(input))
 }
 
-pub fn create_session(key: Vec<u8>, cookie_name: str, subject: str, data: str, entropy: Vec<u8>, now: i64, ttl_seconds: i64) -> Result<str, str> {
+priv fn create_session_window(key: Vec<u8>, cookie_name: str, subject: str, data: str, entropy: Vec<u8>, issued_at: i64, expires_at: i64) -> Result<str, str> {
     let e = key_error(key)
     if !e.is_empty() { return .Err(e) }
     e = cookie_name_error(cookie_name)
     if !e.is_empty() { return .Err(e) }
-    e = now_error(now)
+    e = now_error(issued_at)
     if !e.is_empty() { return .Err(e) }
-    e = ttl_error(ttl_seconds, 60, 2592000)
-    if !e.is_empty() { return .Err(e) }
+    if expires_at <= issued_at || expires_at - issued_at > 2592000 {
+        return .Err("session lifetime is out of range")
+    }
     e = entropy_error(entropy, 32)
     if !e.is_empty() { return .Err(e) }
     if entropy.len() > 64 { return .Err("entropy is too long") }
     if subject.is_empty() || subject.len() > 255 || has_control(subject) {
         return .Err("session subject is malformed")
     }
-    if data.len() > 2048 || has_control(data) {
+    if data.len() > 1900 || has_control(data) {
         return .Err("session data is malformed")
     }
     let session_id = b64url_encode(entropy)
-    let payload = "1\n${now}\n${now + ttl_seconds}\n${session_id}\n${b64url_encode(bytes_of(subject))}\n${b64url_encode(bytes_of(data))}"
+    let payload = "1\n${issued_at}\n${expires_at}\n${session_id}\n${b64url_encode(bytes_of(subject))}\n${b64url_encode(bytes_of(data))}"
     let payload_b64 = b64url_encode(bytes_of(payload))
     let mac = session_mac(key, cookie_name, payload_b64)
-    .Ok("v1.${payload_b64}.${b64url_encode(mac)}")
+    let value = "v1.${payload_b64}.${b64url_encode(mac)}"
+    // The subject/data/entropy caps above are sized so the
+    // double-base64url wire value always fits the 4096-byte
+    // cookie budget verify_session enforces; this guard keeps
+    // that invariant explicit if a cap ever changes.
+    if value.len() > 4096 { return .Err("session value is too long") }
+    .Ok(value)
+}
+
+pub fn create_session(key: Vec<u8>, cookie_name: str, subject: str, data: str, entropy: Vec<u8>, now: i64, ttl_seconds: i64) -> Result<str, str> {
+    let e = now_error(now)
+    if !e.is_empty() { return .Err(e) }
+    e = ttl_error(ttl_seconds, 60, 2592000)
+    if !e.is_empty() { return .Err(e) }
+    create_session_window(key, cookie_name, subject, data, entropy, now, now + ttl_seconds)
 }
 
 pub fn create_session_random(key: Vec<u8>, cookie_name: str, subject: str, data: str, now: i64, ttl_seconds: i64) -> Result<str, str> needs { std.sys.Random } fails { std.os.Errno } {
@@ -700,7 +1013,7 @@ priv fn verify_session_with_key(key: Vec<u8>, cookie_name: str, value: str, now:
     if parts.len() != 3 || parts[0] != "v1" {
         return .Err("session cookie is malformed")
     }
-    let mac_r = b64url_decode(parts[2])
+    let mac_r = b64url_decode_capped(parts[2], 64)
     let mac = match mac_r {
         .Ok(v) => v,
         .Err(m) => return .Err(m),
@@ -710,7 +1023,7 @@ priv fn verify_session_with_key(key: Vec<u8>, cookie_name: str, value: str, now:
     if !constant_time_eq(expected, mac) {
         return .Err("session cookie signature does not verify")
     }
-    let payload_bytes_r = b64url_decode(parts[1])
+    let payload_bytes_r = b64url_decode_capped(parts[1], 4096)
     let payload_bytes = match payload_bytes_r {
         .Ok(v) => v,
         .Err(m) => return .Err(m),
@@ -733,7 +1046,7 @@ priv fn verify_session_with_key(key: Vec<u8>, cookie_name: str, value: str, now:
     if !token_charset_ok(session_id, 43, 86) {
         return .Err("session id is malformed")
     }
-    let subject_r = b64url_decode(fields[4])
+    let subject_r = b64url_decode_capped(fields[4], 512)
     let subject_bytes = match subject_r {
         .Ok(v) => v,
         .Err(m) => return .Err(m),
@@ -746,7 +1059,7 @@ priv fn verify_session_with_key(key: Vec<u8>, cookie_name: str, value: str, now:
     let data = if fields[5].is_empty() {
         ""
     } else {
-        let data_r = b64url_decode(fields[5])
+        let data_r = b64url_decode_capped(fields[5], 4096)
         let data_bytes = match data_r {
             .Ok(v) => v,
             .Err(m) => return .Err(m),
@@ -760,7 +1073,7 @@ priv fn verify_session_with_key(key: Vec<u8>, cookie_name: str, value: str, now:
     if subject.is_empty() || subject.len() > 255 || has_control(subject) {
         return .Err("session subject is malformed")
     }
-    if data.len() > 2048 || has_control(data) {
+    if data.len() > 1900 || has_control(data) {
         return .Err("session data is malformed")
     }
     if issued_at <= 0 || expires_at <= issued_at || expires_at - issued_at > 2592000 {
@@ -803,17 +1116,63 @@ pub fn verify_session_keys(keys: Vec<Vec<u8>>, cookie_name: str, value: str, now
     }
 }
 
-// Rotation with re-issue: verify against the key list (newest
-// first), then mint a fresh value under the newest key with a new
-// session id, preserving subject and data. Use on sign-in, on
-// privilege change, and to retire a previous key.
-pub fn rotate_session(keys: Vec<Vec<u8>>, cookie_name: str, value: str, entropy: Vec<u8>, now: i64, ttl_seconds: i64) -> Result<str, str> {
+// Verify, then refuse if the session id is on the caller's
+// revocation denylist (logout, password change, compromise:
+// record Session.session_id there, with the session's expiry
+// for pruning). Stateless values cannot revoke themselves;
+// this is the revocation hook, and a denylist over the cap is
+// refused outright rather than partially checked. Every entry
+// is compared in constant time, without early exit.
+pub fn verify_session_keys_revoked(keys: Vec<Vec<u8>>, cookie_name: str, value: str, now: i64, revoked_session_ids: Vec<str>) -> Result<Session, str> {
+    if revoked_session_ids.len() > 10000 {
+        return .Err("revocation list is too long")
+    }
     let verified_r = verify_session_keys(keys, cookie_name, value, now)
     let verified = match verified_r {
         .Ok(v) => v,
         .Err(m) => return .Err(m),
     }
-    create_session(keys[0], cookie_name, verified.subject, verified.data, entropy, now, ttl_seconds)
+    let revoked = false
+    for entry in revoked_session_ids {
+        if constant_time_eq_str(entry, verified.session_id) {
+            revoked = true
+        }
+    }
+    if revoked { return .Err("session has been revoked") }
+    .Ok(verified)
+}
+
+// Rotation with re-issue: verify against the key list (newest
+// first), then mint a fresh value under the newest key with a new
+// session id, preserving subject and data. Use on sign-in, on
+// privilege change, and to retire a previous key. The original
+// issued-at is preserved and the new expiry is capped at
+// issued-at + 30 days, so refreshing a stolen value can never
+// extend its absolute lifetime past that cap -- rotation is an
+// idle refresh, not a new absolute window. (A fresh sign-in
+// mints a new issued-at via create_session.) The old session id
+// should be added to the revocation denylist by the caller.
+pub fn rotate_session(keys: Vec<Vec<u8>>, cookie_name: str, value: str, entropy: Vec<u8>, now: i64, ttl_seconds: i64) -> Result<str, str> {
+    let e = now_error(now)
+    if !e.is_empty() { return .Err(e) }
+    e = ttl_error(ttl_seconds, 60, 2592000)
+    if !e.is_empty() { return .Err(e) }
+    let verified_r = verify_session_keys(keys, cookie_name, value, now)
+    let verified = match verified_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let absolute_cap = verified.issued_at + 2592000
+    let expires_at = if now + ttl_seconds < absolute_cap {
+        now + ttl_seconds
+    } else {
+        absolute_cap
+    }
+    if expires_at - now < 60 {
+        return .Err("session absolute lifetime is exhausted")
+    }
+    create_session_window(keys[0], cookie_name, verified.subject,
+        verified.data, entropy, verified.issued_at, expires_at)
 }
 
 priv fn csrf_mac(key: Vec<u8>, session_id: str, expires_at: i64, random_b64: str) -> Vec<u8> {
@@ -831,7 +1190,7 @@ pub fn csrf_token(key: Vec<u8>, session_id: str, entropy: Vec<u8>, now: i64, ttl
     e = entropy_error(entropy, 32)
     if !e.is_empty() { return .Err(e) }
     if entropy.len() > 64 { return .Err("entropy is too long") }
-    if !token_charset_ok(session_id, 16, 128) {
+    if !token_charset_ok(session_id, 43, 86) {
         return .Err("session id is malformed")
     }
     let expires_at = now + ttl_seconds
@@ -849,7 +1208,7 @@ pub fn csrf_token_random(key: Vec<u8>, session_id: str, now: i64, ttl_seconds: i
 pub fn verify_csrf(key: Vec<u8>, session_id: str, token: str, now: i64) -> bool {
     if !key_error(key).is_empty() { return false }
     if !now_error(now).is_empty() { return false }
-    if !token_charset_ok(session_id, 16, 128) { return false }
+    if !token_charset_ok(session_id, 43, 86) { return false }
     if token.is_empty() || token.len() > 256 || has_space_or_control(token) { return false }
     let parts = token.split(".")
     if parts.len() != 4 || parts[0] != "v1" { return false }
@@ -857,13 +1216,13 @@ pub fn verify_csrf(key: Vec<u8>, session_id: str, token: str, now: i64) -> bool 
     if expires_at <= 0 || "${expires_at}" != parts[1] { return false }
     if now >= expires_at { return false }
     if expires_at - now > 86400 { return false }
-    let random_r = b64url_decode(parts[2])
+    let random_r = b64url_decode_capped(parts[2], 128)
     let random_bytes = match random_r {
         .Ok(v) => v,
         .Err(_) => return false,
     }
     if random_bytes.len() < 32 || random_bytes.len() > 64 { return false }
-    let mac_r = b64url_decode(parts[3])
+    let mac_r = b64url_decode_capped(parts[3], 64)
     let mac = match mac_r {
         .Ok(v) => v,
         .Err(_) => return false,
@@ -877,9 +1236,24 @@ pub fn verify_csrf(key: Vec<u8>, session_id: str, token: str, now: i64) -> bool 
 // cookie (Secure, SameSite=Lax or Strict, readable by script) and
 // in a custom header. Both sides need at least 43 token characters.
 pub fn verify_double_submit(cookie_token: str, header_token: str) -> bool {
-    if !token_charset_ok(cookie_token, 43, 256) { return false }
-    if !token_charset_ok(header_token, 43, 256) { return false }
-    constant_time_eq_str(cookie_token, header_token)
+    // Both sides must be canonical base64url of 32..64 random
+    // bytes (the shape random_token mints): a low-entropy or
+    // attacker-planted value like 43 dots must not pass just
+    // because both copies agree.
+    let cookie_bytes = match b64url_decode_capped(cookie_token, 128) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let header_bytes = match b64url_decode_capped(header_token, 128) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    if cookie_bytes.len() < 32 || cookie_bytes.len() > 64 { return false }
+    if header_bytes.len() < 32 || header_bytes.len() > 64 { return false }
+    if degenerate_bytes(cookie_bytes) || degenerate_bytes(header_bytes) {
+        return false
+    }
+    constant_time_eq(cookie_bytes, header_bytes)
 }
 
 // ---------- cookie headers ----------
@@ -920,6 +1294,7 @@ pub struct CookieOptions {
     pub same_site: str
     pub secure: bool
     pub http_only: bool
+    pub partitioned: bool
 }
 
 pub fn CookieOptions.session_default() -> CookieOptions {
@@ -929,7 +1304,95 @@ pub fn CookieOptions.session_default() -> CookieOptions {
         same_site: "Lax",
         secure: true,
         http_only: true,
+        partitioned: false,
     }
+}
+
+// A Domain attribute value that means what it says: dot-separated
+// DNS labels (letters/digits/hyphen, no empty label, no leading or
+// trailing hyphen, no port, path, wildcard, or "="), at least two
+// labels with an alphabetic (or punycode) TLD -- so "com",
+// "example..com", "-bad-.com", "*.example.com", and
+// "example.com:443" are all refused instead of being silently
+// ignored or widened by the browser. "localhost" is the one
+// single-label exception, for development. Empty means host-only.
+priv fn cookie_domain_error(domain: str) -> str {
+    if domain.is_empty() { return "" }
+    if domain.len() > 253 { return "cookie domain is malformed" }
+    if domain.lower() == "localhost" { return "" }
+    let labels = domain.split(".")
+    if labels.len() < 2 { return "cookie domain is malformed" }
+    for label in labels {
+        if label.is_empty() || label.len() > 63 { return "cookie domain is malformed" }
+        if label.starts_with("-") || label.ends_with("-") { return "cookie domain is malformed" }
+        let i: u64 = 0
+        loop {
+            if i >= label.len() { break }
+            let b = label.byte(i)
+            let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+                || (b >= 48 && b <= 57) || b == 45
+            if !ok { return "cookie domain is malformed" }
+            i = i + 1
+        }
+    }
+    let tld = labels[labels.len() - 1].lower()
+    if tld.len() < 2 { return "cookie domain is malformed" }
+    if !tld.starts_with("xn--") {
+        let i: u64 = 0
+        loop {
+            if i >= tld.len() { break }
+            let b = tld.byte(i)
+            if b < 97 || b > 122 { return "cookie domain is malformed" }
+            i = i + 1
+        }
+    }
+    ""
+}
+
+// A Path attribute value: absolute, pchar plus "/" only (no
+// backslash -- browsers treat "/\admin" as "/admin" -- no "?", "#",
+// quote, or other delimiters), and no "." or ".." segment, so the
+// scope the caller wrote is the scope the browser applies.
+priv fn cookie_path_error(path: str) -> str {
+    if path.is_empty() || path.len() > 256 || !path.starts_with("/") {
+        return "cookie path is malformed"
+    }
+    let i: u64 = 0
+    loop {
+        if i >= path.len() { break }
+        let b = path.byte(i)
+        let ok = is_unreserved(b) || b == 47 || b == 37 || b == 33
+            || b == 36 || b == 38 || b == 39 || b == 40 || b == 41
+            || b == 42 || b == 43 || b == 44 || b == 58 || b == 61
+            || b == 64
+        if !ok { return "cookie path is malformed" }
+        i = i + 1
+    }
+    for segment in path.split("/") {
+        if segment == "." || segment == ".." { return "cookie path is malformed" }
+    }
+    // Percent-encoding must be well-formed and must not smuggle
+    // a dot, slash, or backslash segment past the checks above
+    // ("/%2e%2e/admin" is "/../admin" to a decoding router, so
+    // the browser's literal Path scope would not be the scope
+    // the application routes on).
+    let j: u64 = 0
+    loop {
+        if j >= path.len() { break }
+        if path.byte(j) == 37 {
+            if j + 2 >= path.len() { return "cookie path is malformed" }
+            let hi = hex_val(path.byte(j + 1))
+            let lo = hex_val(path.byte(j + 2))
+            if hi < 0 || lo < 0 { return "cookie path is malformed" }
+            let decoded = hi * 16 + lo
+            if decoded == 46 || decoded == 47 || decoded == 92 || decoded < 32 || decoded == 127 {
+                return "cookie path is malformed"
+            }
+            j = j + 2
+        }
+        j = j + 1
+    }
+    ""
 }
 
 priv fn cookie_options_error(name: str, options: CookieOptions) -> str {
@@ -939,23 +1402,28 @@ priv fn cookie_options_error(name: str, options: CookieOptions) -> str {
     if options.same_site == "None" && !options.secure {
         return "SameSite=None requires Secure"
     }
-    if options.path.is_empty() || options.path.len() > 256
-        || !options.path.starts_with("/") || has_space_or_control(options.path)
-        || !valid_header_value(options.path)
-        || options.path.contains(";") {
-        return "cookie path is malformed"
+    // CHIPS: a partitioned cookie is only stored cross-site when
+    // it is Secure and SameSite=None; anything else is dropped
+    // silently by the browser, so refuse it here instead.
+    if options.partitioned && (!options.secure || options.same_site != "None") {
+        return "Partitioned cookies require Secure and SameSite=None"
     }
-    if options.domain.len() > 253 || has_space_or_control(options.domain)
-        || !valid_header_value(options.domain)
-        || options.domain.contains(";") || options.domain.starts_with(".") {
-        return "cookie domain is malformed"
-    }
-    if name.starts_with("__Host-") {
+    let e = cookie_path_error(options.path)
+    if !e.is_empty() { return e }
+    e = cookie_domain_error(options.domain)
+    if !e.is_empty() { return e }
+    // Browsers enforce the __Host- / __Secure- prefixes
+    // case-insensitively, so "__host-session" or "__SECURE-x"
+    // must meet the same rules or the cookie is refused by the
+    // browser without any signal here.
+    let lower_name = name.lower()
+    if lower_name.starts_with("__host-") {
         if !options.secure { return "__Host- cookies require Secure" }
         if options.path != "/" { return "__Host- cookies require Path=/" }
         if !options.domain.is_empty() { return "__Host- cookies must not set Domain" }
+        if options.partitioned { return "__Host- cookies must not be Partitioned" }
     }
-    if name.starts_with("__Secure-") && !options.secure {
+    if lower_name.starts_with("__secure-") && !options.secure {
         return "__Secure- cookies require Secure"
     }
     ""
@@ -985,13 +1453,23 @@ pub fn cookie_header(name: str, value: str, max_age_seconds: i64, options: Cooki
     if options.secure { out.push("; Secure") }
     out.push("; SameSite=")
     out.push(options.same_site)
+    if options.partitioned { out.push("; Partitioned") }
+    // Browsers drop a Set-Cookie line over roughly 4096 bytes
+    // without any error; refuse it here so the failure is loud
+    // at build time instead of a session that never sticks.
+    if out.len() > 4096 { return .Err("cookie header is too long") }
+    if !valid_header_value(out) { return .Err("cookie header is malformed") }
     .Ok(out)
 }
 
 // Session cookies are always Secure, HttpOnly, SameSite=Lax,
 // Path=/. Prefer a __Host- prefixed name such as __Host-session.
+// A Max-Age of 0 would expire the session the moment it is set,
+// so it is refused here; use clear_session_cookie_header to log
+// out.
 pub fn session_cookie_header(name: str, value: str, max_age_seconds: i64) -> Result<str, str> {
     if value.is_empty() { return .Err("session cookie value is empty") }
+    if max_age_seconds == 0 { return .Err("session cookie Max-Age must be positive") }
     cookie_header(name, value, max_age_seconds, CookieOptions.session_default())
 }
 
@@ -999,13 +1477,42 @@ pub fn clear_session_cookie_header(name: str) -> Result<str, str> {
     cookie_header(name, "", 0, CookieOptions.session_default())
 }
 
-// Reads one cookie from a Cookie request header. A repeated name
-// is refused: duplicates are a classic cookie-tossing signal.
+// Clear a cookie with exactly the attributes it was set with:
+// a cookie set with a custom Domain/Path/Partitioned is only
+// deleted by a clearing header carrying the same scope, so
+// logout must go through this (not the session default) for any
+// non-default cookie.
+pub fn clear_cookie_header(name: str, options: CookieOptions) -> Result<str, str> {
+    cookie_header(name, "", 0, options)
+}
+
+// Reads one cookie from a Cookie request header. A repeated
+// target name is refused: duplicates are a classic cookie-tossing
+// signal. A malformed pair for some *other* cookie is ignored,
+// not fatal: a sibling subdomain that plants a broken cookie must
+// not be able to deny parsing of the session cookie. The target
+// pair itself is strict -- no spaces around "=", a value in the
+// builder's charset -- because a non-canonical target pair is
+// exactly what a tossing attempt looks like.
 pub fn cookie_value(header: str, name: str) -> Result<Option<str>, str> {
     let e = cookie_name_error(name)
     if !e.is_empty() { return .Err(e) }
-    if header.len() > 8192 || has_control(header) || !valid_header_value(header.trim()) {
+    if header.len() > 8192 {
         return .Err("cookie header is malformed")
+    }
+    // CR/LF/NUL and other C0 controls (tab excepted) can never
+    // appear in a header line; refuse those. Tab separators and
+    // non-ASCII bytes in a *sibling* cookie are tolerated and
+    // that pair ignored below -- only the target pair is strict,
+    // so a broken sibling cannot deny the session cookie.
+    let hi: u64 = 0
+    loop {
+        if hi >= header.len() { break }
+        let b = header.byte(hi)
+        if (b < 32 && b != 9) || b == 127 {
+            return .Err("cookie header is malformed")
+        }
+        hi = hi + 1
     }
     let found: Option<str> = .None
     if header.trim().is_empty() { return .Ok(.None) }
@@ -1015,16 +1522,21 @@ pub fn cookie_value(header: str, name: str) -> Result<Option<str>, str> {
         let trimmed = pair.trim()
         if trimmed.is_empty() { continue }
         let eq = (try trimmed.find("=")).ok()
-        if eq is .None { return .Err("cookie pair is malformed") }
+        if eq is .None { continue }
         let idx = eq ?? 0
-        let key = trimmed[0..idx].trim()
-        let val = trimmed[idx + 1..trimmed.len()].trim()
-        if key == name {
-            if found is .Some(_) { return .Err("duplicate cookie") }
-            e = cookie_value_error(val)
-            if !e.is_empty() { return .Err(e) }
-            found = .Some(val.clone())
+        let raw_key = trimmed[0..idx]
+        let raw_val = trimmed[idx + 1..trimmed.len()]
+        if raw_key.trim() != name { continue }
+        // The target, but written non-canonically ("name =v" or
+        // "name= v"): refuse rather than guess which cookie the
+        // browser meant.
+        if raw_key != name || raw_val.starts_with(" ") || raw_val.ends_with(" ") {
+            return .Err("cookie pair is malformed")
         }
+        if found is .Some(_) { return .Err("duplicate cookie") }
+        e = cookie_value_error(raw_val)
+        if !e.is_empty() { return .Err(e) }
+        found = .Some(raw_val.clone())
     }
     .Ok(found)
 }
@@ -1039,12 +1551,45 @@ pub struct RateLimiter {
     last_unix_ms: u64
 }
 
-pub fn RateLimiter.new(capacity: f64, refill_per_second: f64, now_unix_ms: u64) -> RateLimiter {
-    RateLimiter { capacity: capacity, refill_per_second: refill_per_second, tokens: capacity, last_unix_ms: now_unix_ms }
+pub const MAX_RATE_LIMITER_CAPACITY: f64 = 1000000.0
+pub const MAX_RATE_LIMITER_REFILL_PER_SECOND: f64 = 1000000.0
+
+// Finite and inside [lo, hi]. NaN fails the self-equality check;
+// infinities fail because inf - inf is NaN, not 0.
+priv fn rate_value_ok(x: f64, lo: f64, hi: f64) -> bool {
+    x == x && (x - x) == 0.0 && x >= lo && x <= hi
 }
 
-// Returns true and consumes one token when allowed.
+// Capacity must be finite and at least 1 token, refill finite and
+// positive, both under a sanity ceiling. This rejects the silent
+// failure modes of an unvalidated f64 config: capacity=inf would
+// allow forever (inf - 1 == inf), refill=inf would refill the
+// whole bucket after any elapsed time, and NaN would deny (or
+// freeze) the bucket permanently.
+pub fn RateLimiter.new(capacity: f64, refill_per_second: f64, now_unix_ms: u64) -> Result<RateLimiter, str> {
+    if !rate_value_ok(capacity, 1.0, MAX_RATE_LIMITER_CAPACITY) {
+        return .Err("rate limiter capacity out of range")
+    }
+    if refill_per_second <= 0.0
+        || !rate_value_ok(refill_per_second, 0.0, MAX_RATE_LIMITER_REFILL_PER_SECOND) {
+        return .Err("rate limiter refill out of range")
+    }
+    .Ok(RateLimiter { capacity: capacity, refill_per_second: refill_per_second, tokens: capacity, last_unix_ms: now_unix_ms })
+}
+
+// Returns true and consumes one token when allowed. A clock that
+// moves backwards grants nothing and does not rewind the refill
+// baseline, so an NTP correction cannot mint tokens; callers
+// should pass a monotonic clock where one is available.
 pub fn RateLimiter.allow(mut rl: RateLimiter, now_unix_ms: u64) -> bool {
+    // Defensive: a limiter that somehow holds invalid values
+    // (only constructible inside this package) denies, never allows.
+    if !rate_value_ok(rl.capacity, 1.0, MAX_RATE_LIMITER_CAPACITY)
+        || rl.refill_per_second <= 0.0
+        || !rate_value_ok(rl.refill_per_second, 0.0, MAX_RATE_LIMITER_REFILL_PER_SECOND)
+        || !(rl.tokens >= 0.0) {
+        return false
+    }
     if now_unix_ms > rl.last_unix_ms {
         let elapsed = (now_unix_ms - rl.last_unix_ms).to_f64() / 1000.0
         rl.tokens = rl.tokens + elapsed * rl.refill_per_second
@@ -1057,4 +1602,111 @@ pub fn RateLimiter.allow(mut rl: RateLimiter, now_unix_ms: u64) -> bool {
     } else {
         false
     }
+}
+
+
+// Milliseconds until the next token is available at
+// now_unix_ms (0 if one is available now), for a Retry-After
+// response. Read-only: it accounts for refill up to now
+// without consuming or mutating the bucket, and a backwards
+// clock grants nothing. Saturates instead of overflowing for
+// a near-zero refill rate.
+pub fn RateLimiter.retry_after_ms(rl: RateLimiter, now_unix_ms: u64) -> u64 {
+    if !rate_value_ok(rl.capacity, 1.0, MAX_RATE_LIMITER_CAPACITY)
+        || rl.refill_per_second <= 0.0
+        || !rate_value_ok(rl.refill_per_second, 0.0, MAX_RATE_LIMITER_REFILL_PER_SECOND)
+        || !(rl.tokens >= 0.0) {
+        return 18446744073709551615
+    }
+    let tokens = rl.tokens
+    if now_unix_ms > rl.last_unix_ms {
+        let elapsed = (now_unix_ms - rl.last_unix_ms).to_f64() / 1000.0
+        tokens = tokens + elapsed * rl.refill_per_second
+        if tokens > rl.capacity { tokens = rl.capacity }
+    }
+    if tokens >= 1.0 { return 0 }
+    let wait_ms = (1.0 - tokens) / rl.refill_per_second * 1000.0
+    if !(wait_ms >= 0.0) || wait_ms > 9007199254740992.0 {
+        return 18446744073709551615
+    }
+    let whole = wait_ms.to_u64()
+    if whole.to_f64() < wait_ms { return whole + 1 }
+    if whole == 0 { return 1 }
+    whole
+}
+
+// Per-key token buckets (per account, per IP): one shared
+// bucket lets one attacker exhaust everyone, and an unbounded
+// key map lets rotating keys grow memory without bound. The
+// key count is capped; a new key beyond the cap is refused
+// (existing buckets keep working) rather than evicting a
+// victim's bucket for the attacker's fresh one. Keys are
+// caller-chosen identifiers, 1..256 bytes, no controls --
+// hash or normalise raw input before using it as a key, and
+// do not use a secret as a key.
+pub struct KeyedRateLimiter {
+    buckets: Map<str, RateLimiter>
+    capacity: f64
+    refill_per_second: f64
+    max_keys: u64
+    key_count: u64
+}
+
+pub fn KeyedRateLimiter.new(capacity: f64, refill_per_second: f64, max_keys: u64) -> Result<KeyedRateLimiter, str> {
+    if max_keys < 1 || max_keys > 100000 {
+        return .Err("keyed rate limiter max_keys out of range")
+    }
+    // Reuse the single-bucket validation for capacity/refill.
+    match RateLimiter.new(capacity, refill_per_second, 0) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    .Ok(KeyedRateLimiter {
+        buckets: Map.new<str, RateLimiter>(),
+        capacity: capacity,
+        refill_per_second: refill_per_second,
+        max_keys: max_keys,
+        key_count: 0,
+    })
+}
+
+priv fn rate_key_ok(key: str) -> bool {
+    if key.is_empty() || key.len() > 256 { return false }
+    !has_control(key)
+}
+
+pub fn KeyedRateLimiter.allow(mut limiter: KeyedRateLimiter, key: str, now_unix_ms: u64) -> bool {
+    if !rate_key_ok(key) { return false }
+    let existing = limiter.buckets.lookup(key)
+    if existing is .Some(bucket) {
+        let allowed = bucket.allow(now_unix_ms)
+        limiter.buckets.insert(key.clone(), bucket)
+        return allowed
+    }
+    if limiter.key_count >= limiter.max_keys { return false }
+    let fresh = match RateLimiter.new(limiter.capacity,
+            limiter.refill_per_second, now_unix_ms) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let allowed = fresh.allow(now_unix_ms)
+    limiter.buckets.insert(key.clone(), fresh)
+    limiter.key_count = limiter.key_count + 1
+    allowed
+}
+
+pub fn KeyedRateLimiter.retry_after_ms(limiter: KeyedRateLimiter, key: str, now_unix_ms: u64) -> u64 {
+    if !rate_key_ok(key) { return 18446744073709551615 }
+    let existing = limiter.buckets.lookup(key)
+    if existing is .Some(bucket) {
+        return bucket.retry_after_ms(now_unix_ms)
+    }
+    if limiter.key_count >= limiter.max_keys {
+        return 18446744073709551615
+    }
+    0
+}
+
+pub fn KeyedRateLimiter.key_count(limiter: KeyedRateLimiter) -> u64 {
+    limiter.key_count
 }

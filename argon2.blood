@@ -845,8 +845,14 @@ fn blake2b_compress(mut h: Vec<u64>, data: Vec<u8>, offset: u64, block_len: u64,
     h[7] = h[7] ^ v7 ^ v15
 }
 
-// BLAKE2b with a digest length of 1..64 bytes.
-pub fn blake2b(out_len: u64, data: Vec<u8>) -> Vec<u8> {
+// BLAKE2b with a digest length of 1..64 bytes. Any other length
+// is rejected before any work: 0 would be an empty "digest" a
+// careless caller could compare equal to another empty value,
+// and >64 would read past the 8-word state.
+pub fn blake2b(out_len: u64, data: Vec<u8>) -> Result<Vec<u8>, str> {
+    if out_len < 1 || out_len > 64 {
+        return .Err("blake2b out_len out of range 1..64")
+    }
     let h = blake2b_iv()
     // Parameter block: digest length, key length 0, fanout 1, depth 1.
     h[0] = h[0] ^ (16842752 ^ out_len)
@@ -869,10 +875,16 @@ pub fn blake2b(out_len: u64, data: Vec<u8>) -> Vec<u8> {
         i = i + 1
     }
     wipe_words64(mut h)
-    out
+    .Ok(out)
 }
 
-pub fn blake2b_512(data: Vec<u8>) -> Vec<u8> { blake2b(64, data) }
+// BLAKE2b-512 is always in range, so it stays infallible.
+pub fn blake2b_512(data: Vec<u8>) -> Vec<u8> {
+    match blake2b(64, data) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<u8>(),
+    }
+}
 
 // ---------- Argon2 (RFC 9106, version 0x13) ----------
 //
@@ -895,7 +907,10 @@ fn push_bytes(mut out: Vec<u8>, bs: Vec<u8>) {
 // H' from RFC 9106 section 3.2: variable-length hash built on
 // BLAKE2b. Short outputs hash directly; long outputs chain
 // 32-byte prefixes of successive BLAKE2b-512 digests.
-fn blake2b_long(out_len: u64, data: Vec<u8>) -> Vec<u8> {
+fn blake2b_long(out_len: u64, data: Vec<u8>) -> Result<Vec<u8>, str> {
+    if out_len < 1 || out_len > 1048576 {
+        return .Err("blake2b_long out_len out of range")
+    }
     let input = Vec.new<u8>()
     push_le32(mut input, out_len)
     push_bytes(mut input, data)
@@ -926,10 +941,20 @@ fn blake2b_long(out_len: u64, data: Vec<u8>) -> Vec<u8> {
         }
         done = done + 1
     }
-    push_bytes(mut out, blake2b(out_len - 32 * chunks, v))
+    // The final chunk is 33..64 bytes by construction of chunks.
+    let tail = match blake2b(out_len - 32 * chunks, v) {
+        .Ok(t) => t,
+        .Err(e) => {
+            wipe_bytes(mut input)
+            wipe_bytes(mut v)
+            wipe_bytes(mut out)
+            return .Err(e)
+        }
+    }
+    push_bytes(mut out, tail)
     wipe_bytes(mut input)
     wipe_bytes(mut v)
-    out
+    .Ok(out)
 }
 
 @overflow(wrap)
@@ -1364,14 +1389,44 @@ fn argon2_next_address_block(mut scratch: Vec<u64>, mut r: Vec<u64>, mut q: Vec<
 // Generic Argon2, version 0x13. variant: 0 = Argon2d, 1 =
 // Argon2i, 2 = Argon2id. memory_kib is the memory size in KiB
 // (1 KiB blocks); RFC 9106 requires memory_kib >= 8 * lanes.
-// secret and ad may be empty. Returns an empty vector when a
-// parameter is outside the usable range.
-pub fn argon2(password: Vec<u8>, salt: Vec<u8>, secret: Vec<u8>, ad: Vec<u8>, time_cost: u64, memory_kib: u64, lanes: u64, out_len: u64, variant: u64) -> Vec<u8> {
-    if time_cost < 1 || lanes < 1 || lanes > 16777215 || out_len < 4 || variant > 2 {
-        return Vec.new<u8>()
+// secret and ad may be empty; the salt must be at least 8 bytes.
+// Every parameter is validated against the same caps the
+// password-verification path uses, before any allocation, and
+// invalid parameters are an Err -- never an empty tag, a clamped
+// memory size (which would compute a tag for different parameters
+// than the caller asked for), or a truncated H0 encoding.
+pub fn argon2(password: Vec<u8>, salt: Vec<u8>, secret: Vec<u8>, ad: Vec<u8>, time_cost: u64, memory_kib: u64, lanes: u64, out_len: u64, variant: u64) -> Result<Vec<u8>, str> {
+    if variant > 2 {
+        return .Err("argon2 variant out of range")
     }
-    let segment_length = memory_kib / (4 * lanes)
-    let seg = if segment_length < 2 { 2 } else { segment_length }
+    if time_cost < 1 || time_cost > MAX_ARGON2_TIME_COST {
+        return .Err("argon2 time_cost out of range")
+    }
+    if lanes < 1 || lanes > MAX_ARGON2_LANES {
+        return .Err("argon2 lanes out of range")
+    }
+    // lanes and time_cost are bounded above, so 8 * lanes is exact
+    // and the division form of the memory*time cap cannot overflow.
+    if memory_kib < 8 * lanes || memory_kib > MAX_ARGON2_MEMORY_KIB {
+        return .Err("argon2 memory_kib out of range")
+    }
+    if memory_kib > MAX_ARGON2_MEMORY_TIME / time_cost {
+        return .Err("argon2 memory*time budget exceeded")
+    }
+    if out_len < 4 || out_len > MAX_ARGON2_OUT_LEN {
+        return .Err("argon2 out_len out of range")
+    }
+    if salt.len() < 8 || salt.len() > MAX_KDF_INPUT_BYTES {
+        return .Err("argon2 salt length out of range")
+    }
+    if password.len() > MAX_KDF_INPUT_BYTES
+        || secret.len() > MAX_KDF_INPUT_BYTES
+        || ad.len() > MAX_KDF_INPUT_BYTES {
+        return .Err("argon2 input too long")
+    }
+    // memory_kib >= 8 * lanes guarantees segment_length >= 2; the
+    // memory actually used is seg * 4 * lanes <= memory_kib.
+    let seg = memory_kib / (4 * lanes)
     let memory_blocks = seg * 4 * lanes
     let lane_length = seg * 4
 
@@ -1409,7 +1464,17 @@ pub fn argon2(password: Vec<u8>, salt: Vec<u8>, secret: Vec<u8>, ad: Vec<u8>, ti
             push_bytes(mut input, h0)
             push_le32(mut input, blk)
             push_le32(mut input, lane)
-            let bytes = blake2b_long(1024, input)
+            let bytes = match blake2b_long(1024, input) {
+                .Ok(b) => b,
+                .Err(e) => {
+                    wipe_bytes(mut input)
+                    wipe_bytes(mut h0)
+                    wipe_words64(mut mem)
+                    wipe_words64(mut r)
+                    wipe_words64(mut q)
+                    return .Err(e)
+                }
+            }
             wipe_bytes(mut input)
             let base = (lane * lane_length + blk) * 128
             let i: u64 = 0
@@ -1524,11 +1589,11 @@ pub fn argon2(password: Vec<u8>, salt: Vec<u8>, secret: Vec<u8>, ad: Vec<u8>, ti
 }
 
 // Argon2id with an optional secret key and associated data.
-pub fn argon2id_keyed(password: Vec<u8>, salt: Vec<u8>, secret: Vec<u8>, ad: Vec<u8>, time_cost: u64, memory_kib: u64, lanes: u64, out_len: u64) -> Vec<u8> {
+pub fn argon2id_keyed(password: Vec<u8>, salt: Vec<u8>, secret: Vec<u8>, ad: Vec<u8>, time_cost: u64, memory_kib: u64, lanes: u64, out_len: u64) -> Result<Vec<u8>, str> {
     argon2(password, salt, secret, ad, time_cost, memory_kib, lanes, out_len, 2)
 }
 
 // Argon2id password hashing / key derivation.
-pub fn argon2id(password: Vec<u8>, salt: Vec<u8>, time_cost: u64, memory_kib: u64, lanes: u64, out_len: u64) -> Vec<u8> {
+pub fn argon2id(password: Vec<u8>, salt: Vec<u8>, time_cost: u64, memory_kib: u64, lanes: u64, out_len: u64) -> Result<Vec<u8>, str> {
     argon2(password, salt, Vec.new<u8>(), Vec.new<u8>(), time_cost, memory_kib, lanes, out_len, 2)
 }

@@ -49,7 +49,19 @@ fn hex_val(b: u8) -> i64 {
     else { -1 }
 }
 
-pub fn hex_decode(s: str) -> Result<Vec<u8>, str> {
+// Decoder input cap: every decoder in this package refuses an
+// input longer than this before allocating anything, so a public
+// decoder handed an unbounded string cannot be turned into a
+// memory denial of service. Callers with a tighter bound (a
+// token, a salt, a tag) use the *_capped variants with their own
+// max_input_len; the cap is on input characters and is checked
+// before any output is allocated. Empty input is an Err in all
+// three decoders: an empty salt or tag must never decode "fine".
+pub const MAX_DECODER_INPUT_BYTES: u64 = 1048576
+
+pub fn hex_decode_capped(s: str, max_input_len: u64) -> Result<Vec<u8>, str> {
+    if s.is_empty() { return .Err("empty hex") }
+    if s.len() > max_input_len { return .Err("hex input too long") }
     if s.len() % 2 != 0 { return .Err("odd hex length") }
     let out = Vec.new<u8>()
     let i: u64 = 0
@@ -62,6 +74,10 @@ pub fn hex_decode(s: str) -> Result<Vec<u8>, str> {
         i = i + 2
     }
     .Ok(out)
+}
+
+pub fn hex_decode(s: str) -> Result<Vec<u8>, str> {
+    hex_decode_capped(s, MAX_DECODER_INPUT_BYTES)
 }
 
 const B64: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
@@ -96,9 +112,12 @@ fn b64_val(b: u8) -> i64 {
 
 // Strict base64url without padding. Rejects padding, foreign
 // characters, impossible lengths, and non-canonical encodings whose
-// trailing bits are not zero (checked by re-encoding).
-pub fn b64url_decode(s: str) -> Result<Vec<u8>, str> {
+// trailing bits are not zero (checked by re-encoding). The input
+// cap is checked before the output (and the re-encode used for
+// the canonical check) is allocated.
+pub fn b64url_decode_capped(s: str, max_input_len: u64) -> Result<Vec<u8>, str> {
     if s.is_empty() { return .Err("empty base64url") }
+    if s.len() > max_input_len { return .Err("base64url input too long") }
     if s.len() % 4 == 1 { return .Err("invalid base64url length") }
     let out = Vec.new<u8>()
     let acc: u64 = 0
@@ -120,6 +139,10 @@ pub fn b64url_decode(s: str) -> Result<Vec<u8>, str> {
     .Ok(out)
 }
 
+pub fn b64url_decode(s: str) -> Result<Vec<u8>, str> {
+    b64url_decode_capped(s, MAX_DECODER_INPUT_BYTES)
+}
+
 
 // ---------- memory wiping (best effort) ----------
 
@@ -135,7 +158,16 @@ pub fn wipe_bytes(mut v: Vec<u8>) {
         v[i] = 0
         i = i + 1
     }
-    let _ = v.len().black_box()
+    // Black-box a checksum of the contents, not just the length,
+    // so the zeroing stores cannot be dead-store eliminated.
+    let acc: u64 = 0
+    let j: u64 = 0
+    loop {
+        if j >= v.len() { break }
+        acc = acc ^ v[j].to_u64()
+        j = j + 1
+    }
+    let _ = acc.black_box()
 }
 
 fn wipe_words32(mut v: Vec<u32>) {
@@ -145,7 +177,14 @@ fn wipe_words32(mut v: Vec<u32>) {
         v[i] = 0
         i = i + 1
     }
-    let _ = v.len().black_box()
+    let acc: u64 = 0
+    let j: u64 = 0
+    loop {
+        if j >= v.len() { break }
+        acc = acc ^ v[j].to_u64()
+        j = j + 1
+    }
+    let _ = acc.black_box()
 }
 
 fn wipe_words64(mut v: Vec<u64>) {
@@ -155,14 +194,41 @@ fn wipe_words64(mut v: Vec<u64>) {
         v[i] = 0
         i = i + 1
     }
-    let _ = v.len().black_box()
+    let acc: u64 = 0
+    let j: u64 = 0
+    loop {
+        if j >= v.len() { break }
+        acc = acc ^ v[j]
+        j = j + 1
+    }
+    let _ = acc.black_box()
 }
 
 // ---------- PBKDF2-HMAC-SHA256 (RFC 8018) ----------
 
 // Built on the canonical HMAC in primitives.blood; there is no
 // second SHA-256 or HMAC implementation in this package.
-pub fn pbkdf2_sha256(password: Vec<u8>, salt: Vec<u8>, iterations: u64, dklen: u64) -> Vec<u8> {
+// Parameters are validated before any work: iterations and dklen
+// must be in range, inputs are length-capped, and the total work
+// (iterations * 32-byte blocks) is budgeted, so hostile or
+// misconfigured parameters are an Err, never a weak hash, an
+// empty key, or an unbounded allocation.
+pub fn pbkdf2_sha256(password: Vec<u8>, salt: Vec<u8>, iterations: u64, dklen: u64) -> Result<Vec<u8>, str> {
+    if iterations < 1 || iterations > MAX_PBKDF2_ITERATIONS {
+        return .Err("pbkdf2 iterations out of range")
+    }
+    if dklen < 1 || dklen > MAX_PBKDF2_DKLEN {
+        return .Err("pbkdf2 dklen out of range")
+    }
+    if password.len() > MAX_KDF_INPUT_BYTES || salt.len() > MAX_KDF_INPUT_BYTES {
+        return .Err("pbkdf2 input too long")
+    }
+    // blocks >= 1 and dklen is capped above, so this division
+    // form of the work cap cannot overflow.
+    let blocks = (dklen + 31) / 32
+    if iterations > MAX_PBKDF2_WORK / blocks {
+        return .Err("pbkdf2 work budget exceeded")
+    }
     let out = Vec.with_capacity<u8>(dklen)
     let block: u64 = 1
     loop {
@@ -192,5 +258,5 @@ pub fn pbkdf2_sha256(password: Vec<u8>, salt: Vec<u8>, iterations: u64, dklen: u
         wipe_bytes(mut t)
         block = block + 1
     }
-    out
+    .Ok(out)
 }
