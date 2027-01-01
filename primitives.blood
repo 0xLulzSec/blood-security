@@ -30,7 +30,12 @@ pub fn hmac_sha256(key: Vec<u8>, data: Vec<u8>) -> Vec<u8> {
 }
 
 // Constant-time equality. Length itself is not hidden; content
-// comparison does not short-circuit.
+// comparison does not short-circuit. Every secret comparison in
+// this package goes through here, and the fixed-length cases
+// (32-byte MACs and KDF tags) check length before comparing, so
+// the length channel carries no secret. This is algorithmic
+// constant time via the standard library, not a cycle-exact
+// guarantee on every CPU.
 pub fn constant_time_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
     std.crypto.ct_eq(a, b)
 }
@@ -43,6 +48,42 @@ pub fn constant_time_eq_str(a: str, b: str) -> bool {
 // no weaker fallback source.
 pub fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { std.os.Errno } {
     std.sys.Random.bytes(n)?
+}
+
+// Checked OS randomness for secret material: 1..1024 bytes,
+// exactly n bytes back, and (for n >= 16) not degenerate -- an
+// all-one-byte or short-period result is a stuck/broken RNG
+// tripwire, refused as an Err instead of being minted into a
+// salt, session id, or token. An OS error still propagates as
+// Errno; there is no weaker fallback source. Callers minting
+// secrets should use this, not random_bytes, so a short read can
+// never silently weaken the result.
+pub fn random_bytes_checked(n: u64) -> Result<Vec<u8>, str> needs { std.sys.Random } fails { std.os.Errno } {
+    if n < 1 || n > 1024 {
+        return .Err("random byte count out of range")
+    }
+    let bs = std.sys.Random.bytes(n)?
+    if bs.len() != n {
+        return .Err("operating system returned short randomness")
+    }
+    if n >= 16 {
+        let period: u64 = 1
+        loop {
+            if period > 8 || period >= bs.len() { break }
+            let repeats = true
+            let i: u64 = period
+            loop {
+                if i >= bs.len() { break }
+                if bs[i] != bs[i % period] { repeats = false; break }
+                i = i + 1
+            }
+            if repeats {
+                return .Err("operating system randomness looks degenerate")
+            }
+            period = period + 1
+        }
+    }
+    .Ok(bs)
 }
 
 // At least 32 bytes of operating-system randomness, base64url

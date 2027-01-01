@@ -27,9 +27,12 @@ In scope — defenses this package provides:
   locked to 1, salt 16–64 bytes, tag 32–64 bytes, password
   1–1024 bytes; below-floor is an `Err`); the raw
   `argon2`/`argon2id` primitives stay primitive-grade and are
-  not a password-storage API. Stored scrypt
-  and PBKDF2-HMAC-SHA256 hashes still verify and are flagged for
-  rehash to Argon2id at next login.
+  not a password-storage API. `scrypt_password_grade`
+  (n >= 131072, r >= 8) and `pbkdf2_password_grade`
+  (>= 600000 iterations) enforce the same OWASP floors for the
+  legacy KDFs, and new scrypt hashes use n=131072. Stored scrypt
+  (legacy n=32768 included) and PBKDF2-HMAC-SHA256 hashes still
+  verify and are flagged for rehash to Argon2id at next login.
 - **Timing attacks** on token, signature, CSRF, and password-hash
   comparison: every secret comparison goes through the one
   constant-time comparison in `primitives.blood`.
@@ -43,10 +46,17 @@ In scope — defenses this package provides:
   keys, and re-issue with a fresh session id on rotation. Rotation
   preserves the original issued-at and caps expiry at issued-at +
   30 days, so refreshing cannot extend a session's absolute
-  lifetime. Values are stateless: revocation is the caller's
-  denylist checked via `verify_session_keys_revoked` (logout,
-  password change, compromise), without which a value stays valid
-  until expiry.
+  lifetime. Values are stateless: revocation is the persistent
+  CRL-style `RevocationList` (logout, password change,
+  compromise) — HMAC-wrapped serialization for storage, a
+  freshness window, a rollback watermark
+  (`parse_revocation_list_min_issued`), prune-only-expired
+  entries, and fail-closed verification
+  (`verify_session_keys_revocation_list` refuses every session
+  when the list is stale or malformed), without which a value
+  stays valid until expiry. The bare
+  `verify_session_keys_revoked` denylist remains for callers
+  assembling their own list.
 - **CSRF**: synchronizer token bound to the session id via
   domain-separated HMAC with its own expiry, verified in constant
   time with a plain-bool result, plus a double-submit comparison.
@@ -95,6 +105,10 @@ In scope — defenses this package provides:
   COOP/COEP/CORP, HSTS with preload, `Cache-Control: no-store`.
 - **Weak randomness**: OS randomness only, fail-closed. An OS error
   propagates; there is no PRNG fallback anywhere in this package.
+  Salts and session/CSRF entropy are minted through
+  `random_bytes_checked` (exact length, degenerate-output
+  tripwire), so a short or stuck read is refused, never minted
+  into a secret.
 - **Hostile stored data**: encoded password hashes with absurd
   parameters are rejected before any KDF work (DoS guard; for
   Argon2id the caps are `m <= 262144 KiB`, `t <= 10`, `p <= 16`,
@@ -144,9 +158,15 @@ In scope — defenses this package provides:
   IPv4-compatible IPv6, Teredo, and ORCHID forms) before a
   server-side fetch; `safe_redirect_path` refuses authority,
   backslash, dot-segment, and percent-encoded separator tricks,
-  and `url_origin_allowed` exact-matches scheme/host/port. It judges the literal host
-  only: DNS rebinding is the fetcher's to close by validating
-  and pinning the resolved address.
+  and `url_origin_allowed` exact-matches scheme/host/port.
+  `url_is_public` judges the literal host only; DNS rebinding is
+  closed by `pin_resolved_url`: the fetcher resolves the name
+  itself, the complete answer must be native public unicast
+  (all-or-nothing, translation forms refused), and the
+  connection goes to the pinned IP literal with SNI/Host on the
+  original name, re-pinning on every redirect. The package has
+  no DNS/socket capability, so a fetcher that re-resolves the
+  name at connect time reopens the hole.
 - **Decoder bounds**: hex/base64/base64url decoding is
   input-capped before allocation (`*_capped` variants take a
   tighter bound) and empty input is an error in all three, so an

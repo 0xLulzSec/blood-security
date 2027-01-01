@@ -366,53 +366,65 @@ fn ipv4_is_public(o: Vec<u64>) -> bool {
     true
 }
 
+// Public-unicast judgement for eight IPv6 groups: loopback,
+// unspecified, link-local, unique-local, multicast, documentation,
+// benchmarking, Teredo/ORCHID/discard/SRv6/site-local and the
+// NAT64 well-known prefix are refused; IPv4-mapped, deprecated
+// IPv4-compatible and 6to4 forms are judged by the IPv4 address
+// they embed. Shared by url_is_public (literal host) and the
+// resolved-IP pinning below (DNS answer), so the two can never
+// drift apart.
+fn ipv6_groups_is_public(g: Vec<u64>) -> bool {
+    if g.len() != 8 { return false }
+    let all_zero = g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0
+        && g[4] == 0 && g[5] == 0 && g[6] == 0 && g[7] == 0
+    let loopback = g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0
+        && g[4] == 0 && g[5] == 0 && g[6] == 0 && g[7] == 1
+    if all_zero || loopback { return false }
+    if g[0] >= 65152 && g[0] <= 65215 { return false }
+    if g[0] >= 64512 && g[0] <= 65023 { return false }
+    if g[0] >= 65280 { return false }
+    if g[0] == 8193 && g[1] == 3512 { return false }
+    if g[0] == 100 && g[1] == 65435 { return false }
+    // Teredo 2001:0000::/32 (embeds an XORed IPv4), ORCHID
+    // 2001:0010::/28 and ORCHIDv2 2001:0020::/28,
+    // benchmarking 2001:0002::/48, discard-only 0100::/64,
+    // SRv6 SIDs 5f00::/16, deprecated site-local fec0::/10.
+    if g[0] == 8193 && g[1] == 0 { return false }
+    if g[0] == 8193 && g[1] >= 16 && g[1] <= 47 { return false }
+    if g[0] == 8193 && g[1] == 2 { return false }
+    if g[0] == 256 && g[1] == 0 && g[2] == 0 && g[3] == 0 { return false }
+    if g[0] == 24320 { return false }
+    if g[0] >= 65216 && g[0] <= 65279 { return false }
+    // IPv4-mapped ::ffff:a.b.c.d and the deprecated
+    // IPv4-compatible ::a.b.c.d are judged by the IPv4
+    // address they embed, so ::127.0.0.1 is loopback.
+    if g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0
+        && g[4] == 0 && (g[5] == 65535 || g[5] == 0) {
+        return ipv4_is_public([g[6] / 256, g[6] % 256, g[7] / 256, g[7] % 256])
+    }
+    if g[0] == 8194 {
+        return ipv4_is_public([g[1] / 256, g[1] % 256, g[2] / 256, g[2] % 256])
+    }
+    return true
+}
+
 // Server-side-fetch check: the URL is valid and its host is not
 // loopback, private, link-local, CGNAT, documentation,
 // benchmarking, multicast, or reserved space, and not a
 // localhost/.local/.internal name. IPv4-mapped and 6to4 IPv6
 // forms are judged by the IPv4 address they embed, and the
-// NAT64 well-known prefix is refused outright. Honest limit:
-// this judges the literal host only -- a public name can still
-// resolve (or rebind) to a private address, so the fetcher must
-// also validate the resolved address and pin it.
+// NAT64 well-known prefix is refused outright. This judges the
+// literal host only -- a public name can still resolve (or
+// rebind) to a private address, so a server-side fetcher must
+// use pin_resolved_url below with the actual DNS answer and
+// connect to the pinned IP literal, never re-resolve the name.
 pub fn url_is_public(s: str) -> bool {
     let parsed = parse_url(s)
     if parsed.len() != 4 { return false }
     let host = parsed[1]
     if parsed[3] == "6" {
-        let g = parse_ipv6(host)
-        if g.len() != 8 { return false }
-        let all_zero = g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0
-            && g[4] == 0 && g[5] == 0 && g[6] == 0 && g[7] == 0
-        let loopback = g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0
-            && g[4] == 0 && g[5] == 0 && g[6] == 0 && g[7] == 1
-        if all_zero || loopback { return false }
-        if g[0] >= 65152 && g[0] <= 65215 { return false }
-        if g[0] >= 64512 && g[0] <= 65023 { return false }
-        if g[0] >= 65280 { return false }
-        if g[0] == 8193 && g[1] == 3512 { return false }
-        if g[0] == 100 && g[1] == 65435 { return false }
-        // Teredo 2001:0000::/32 (embeds an XORed IPv4), ORCHID
-        // 2001:0010::/28 and ORCHIDv2 2001:0020::/28,
-        // benchmarking 2001:0002::/48, discard-only 0100::/64,
-        // SRv6 SIDs 5f00::/16, deprecated site-local fec0::/10.
-        if g[0] == 8193 && g[1] == 0 { return false }
-        if g[0] == 8193 && g[1] >= 16 && g[1] <= 47 { return false }
-        if g[0] == 8193 && g[1] == 2 { return false }
-        if g[0] == 256 && g[1] == 0 && g[2] == 0 && g[3] == 0 { return false }
-        if g[0] == 24320 { return false }
-        if g[0] >= 65216 && g[0] <= 65279 { return false }
-        // IPv4-mapped ::ffff:a.b.c.d and the deprecated
-        // IPv4-compatible ::a.b.c.d are judged by the IPv4
-        // address they embed, so ::127.0.0.1 is loopback.
-        if g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0
-            && g[4] == 0 && (g[5] == 65535 || g[5] == 0) {
-            return ipv4_is_public([g[6] / 256, g[6] % 256, g[7] / 256, g[7] % 256])
-        }
-        if g[0] == 8194 {
-            return ipv4_is_public([g[1] / 256, g[1] % 256, g[2] / 256, g[2] % 256])
-        }
-        return true
+        return ipv6_groups_is_public(parse_ipv6(host))
     }
     if host == "localhost" || host.ends_with(".localhost")
         || host.ends_with(".local") || host.ends_with(".internal")
@@ -422,6 +434,187 @@ pub fn url_is_public(s: str) -> bool {
     let v4 = parse_ipv4(host)
     if v4.len() == 4 { return ipv4_is_public(v4) }
     true
+}
+
+
+// ---------- resolved-IP SSRF pinning (anti DNS-rebinding) ----------
+//
+// url_is_public judges the literal host; it cannot see DNS. A
+// fetcher that validates a name and then lets its HTTP client
+// resolve the name again is open to rebinding/TOCTOU: the second
+// resolution can return 127.0.0.1 or a cloud metadata address.
+// The safe sequence is resolve-then-connect-to-literal:
+//
+//   1. Resolve the host yourself (all A/AAAA records).
+//   2. pin_resolved_url(url, resolved_ips) -- all-or-nothing:
+//      every answer must be a canonical, native, public-unicast
+//      IP literal or the whole pin is refused. A mixed
+//      public+private answer (the rebinding shape) never yields
+//      a usable target, and neither does an empty answer.
+//   3. Connect to target.connect_ip (an IP literal -- no DNS at
+//      connect time, so nothing can rebind), keeping TLS SNI and
+//      certificate verification on target.sni_host and the Host
+//      header on target.host_header. Never connect to the name.
+//   4. On redirect, start again from step 1 for the new URL; a
+//      pin is valid for exactly one origin.
+//
+// Translation forms are refused as connect targets even when the
+// embedded IPv4 is public (::ffff:8.8.8.8, ::8.8.8.8, 6to4,
+// Teredo, NAT64): the OS may translate them to a different
+// destination than the one judged. Only native global unicast
+// (2000::/3 minus special ranges) and canonical public IPv4 pin.
+
+pub struct PinnedTarget {
+    pub scheme: str
+    pub host: str
+    pub connect_ip: str
+    pub port: u64
+    pub host_header: str
+    pub sni_host: str
+    pub connect_authority: str
+}
+
+pub const MAX_RESOLVED_IPS: u64 = 16
+
+fn ipv6_native_public(g: Vec<u64>) -> bool {
+    if g.len() != 8 { return false }
+    // Native global unicast only: 2000::/3.
+    if g[0] < 8192 || g[0] > 16383 { return false }
+    // 6to4 2002::/16 embeds an IPv4 destination; refuse.
+    if g[0] == 8194 { return false }
+    // Documentation 3fff::/20.
+    if g[0] == 16383 && g[1] < 4096 { return false }
+    ipv6_groups_is_public(g)
+}
+
+fn hex_group(v: u64) -> str {
+    if v == 0 { return "0" }
+    let digits = "0123456789abcdef"
+    let out = "".clone()
+    let n = v
+    loop {
+        if n == 0 { break }
+        out = "${digits[(n % 16)..(n % 16) + 1]}${out}"
+        n = n / 16
+    }
+    out
+}
+
+// Canonical text form of an IP literal, or "" if the input is
+// not a canonical IPv4 dotted quad or a parseable IPv6 literal
+// (no brackets, no zone id, no port, no leading-zero/octal/hex
+// IPv4 forms -- parse_ipv4/parse_ipv6 already refuse those).
+pub fn canonical_ip_literal(ip: str) -> str {
+    if ip.is_empty() || ip.len() > 45 { return "" }
+    let v4 = parse_ipv4(ip)
+    if v4.len() == 4 {
+        return "${v4[0]}.${v4[1]}.${v4[2]}.${v4[3]}"
+    }
+    let g = parse_ipv6(ip.lower())
+    if g.len() != 8 { return "" }
+    let out = "".clone()
+    let i: u64 = 0
+    loop {
+        if i >= 8 { break }
+        if i > 0 { out.push(":") }
+        out.push(hex_group(g[i]))
+        i = i + 1
+    }
+    out
+}
+
+// True only for a canonical, native, public-unicast IP literal:
+// the judgement a DNS answer must pass before it may be pinned.
+// Hostnames, private/loopback/link-local/CGNAT/documentation/
+// multicast/reserved addresses, and IPv6 translation forms
+// (mapped/compatible/6to4/Teredo/NAT64) are all false.
+pub fn resolved_ip_is_public(ip: str) -> bool {
+    if ip.is_empty() || ip.len() > 45 { return false }
+    let v4 = parse_ipv4(ip)
+    if v4.len() == 4 { return ipv4_is_public(v4) }
+    ipv6_native_public(parse_ipv6(ip.lower()))
+}
+
+// Pin a server-side fetch to a validated resolved address.
+// resolved_ips is the complete DNS answer for the URL host
+// (1..16 entries); the pin is all-or-nothing. If the URL host is
+// itself an IP literal, the answer must be exactly that address
+// -- a resolver claiming a literal host lives elsewhere is a
+// rebinding attempt. The returned connect_ip/connect_authority
+// are IP literals to dial directly; sni_host is the hostname
+// for TLS SNI/certificate verification ("" for IP-literal hosts,
+// where the certificate must carry the IP SAN) and host_header
+// is the Host value for the original origin.
+pub fn pin_resolved_url(url: str, resolved_ips: Vec<str>) -> Result<PinnedTarget, str> {
+    let parsed = parse_url(url)
+    if parsed.len() != 4 { return .Err("url is not valid") }
+    if !url_is_public(url) {
+        return .Err("url host is not public")
+    }
+    if resolved_ips.is_empty() || resolved_ips.len() > MAX_RESOLVED_IPS {
+        return .Err("resolved address list is empty or too long")
+    }
+    let pinned = Vec.new<str>()
+    for ip in resolved_ips {
+        if !resolved_ip_is_public(ip) {
+            return .Err("resolved address is not public unicast")
+        }
+        let canonical = canonical_ip_literal(ip)
+        if canonical.is_empty() {
+            return .Err("resolved address is not a canonical IP literal")
+        }
+        let seen = false
+        for existing in pinned {
+            if existing == canonical { seen = true }
+        }
+        if !seen { pinned.push(canonical) }
+    }
+    let scheme = parsed[0].clone()
+    let host = parsed[1].clone()
+    let host_is_v6 = parsed[3] == "6"
+    let host_is_v4 = parse_ipv4(host).len() == 4
+    if host_is_v6 || host_is_v4 {
+        let host_canonical = canonical_ip_literal(host)
+        if pinned.len() != 1 || pinned[0] != host_canonical {
+            return .Err("resolved address does not match IP-literal host")
+        }
+    }
+    let default_port: u64 = if scheme == "https" { 443 } else { 80 }
+    let port = if parsed[2].is_empty() {
+        default_port
+    } else {
+        let v: u64 = 0
+        let i: u64 = 0
+        loop {
+            if i >= parsed[2].len() { break }
+            v = v * 10 + (parsed[2].byte(i) - 48).to_u64()
+            i = i + 1
+        }
+        v
+    }
+    let connect_ip = pinned[0].clone()
+    let connect_is_v6 = connect_ip.contains(":")
+    let host_header = if host_is_v6 {
+        if parsed[2].is_empty() { "[${host}]" } else { "[${host}]:${port}" }
+    } else if parsed[2].is_empty() {
+        host.clone()
+    } else {
+        "${host}:${port}"
+    }
+    let connect_authority = if connect_is_v6 {
+        "[${connect_ip}]:${port}"
+    } else {
+        "${connect_ip}:${port}"
+    }
+    .Ok(PinnedTarget {
+        scheme: scheme,
+        host: host.clone(),
+        connect_ip: connect_ip,
+        port: port,
+        host_header: host_header,
+        sni_host: if host_is_v6 || host_is_v4 { "" } else { host },
+        connect_authority: connect_authority,
+    })
 }
 
 // Origin check for API routes: the Origin header value is a
