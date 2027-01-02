@@ -218,7 +218,7 @@ Found a vulnerability? Please report it privately first:
 
 - Open a private security advisory on the GitHub repository
   (Security tab → Report a vulnerability), or
-- Contact the maintainer through the repository owner profile.
+- Email the private security contact: anonymous@rebirth666.com
 
 Please include a reproduction, affected version, and impact. We aim
 to acknowledge within 72 hours, fix confirmed issues before public
