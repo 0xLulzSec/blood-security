@@ -14,7 +14,7 @@ namespace blood_security
 // the HMAC below.
 
 priv fn vec_of_32(a: [u8; 32]) -> Vec<u8> {
-    let out = Vec.new<u8>()
+    let out = Vec.with_capacity<u8>(32)
     for b in a { out.push(b) }
     out
 }
@@ -27,6 +27,17 @@ pub fn sha256_hex(s: str) -> str { hex_encode(sha256(bytes_of(s))) }
 
 pub fn hmac_sha256(key: Vec<u8>, data: Vec<u8>) -> Vec<u8> {
     vec_of_32(std.crypto.hmac_sha256(key, data))
+}
+
+// Package-internal array forms for PBKDF2's inner loop: the same
+// canonical std.crypto HMAC, but the 32-byte chaining value stays
+// in a fixed array instead of allocating a Vec per iteration.
+fn hmac_sha256_array(key: Vec<u8>, data: [u8; 32]) -> [u8; 32] {
+    std.crypto.hmac_sha256(key, data)
+}
+
+fn hmac_sha256_vec_array(key: Vec<u8>, data: Vec<u8>) -> [u8; 32] {
+    std.crypto.hmac_sha256(key, data)
 }
 
 // Constant-time equality. Length itself is not hidden; content

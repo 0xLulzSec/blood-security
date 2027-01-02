@@ -204,6 +204,23 @@ fn wipe_words64(mut v: Vec<u64>) {
     let _ = acc.black_box()
 }
 
+fn wipe_array32(mut v: [u8; 32]) {
+    let i: u64 = 0
+    loop {
+        if i >= 32 { break }
+        v[i] = 0
+        i = i + 1
+    }
+    let acc: u64 = 0
+    let j: u64 = 0
+    loop {
+        if j >= 32 { break }
+        acc = acc ^ v[j].to_u64()
+        j = j + 1
+    }
+    let _ = acc.black_box()
+}
+
 // ---------- PBKDF2-HMAC-SHA256 (RFC 8018) ----------
 
 // Built on the canonical HMAC in primitives.blood; there is no
@@ -236,13 +253,16 @@ pub fn pbkdf2_sha256(password: Vec<u8>, salt: Vec<u8>, iterations: u64, dklen: u
         let msg = Vec.with_capacity<u8>(salt.len() + 4)
         for b in salt { msg.push(b) }
         msg.push_u32_be(block.to_u32())
-        let u = hmac_sha256(password, msg)
+        // Chaining values stay in fixed arrays: no Vec allocation
+        // per iteration (measured 2027-01-02, see BENCHMARKS.md in
+        // the umbrella repository). Wiping is preserved below.
+        let u = hmac_sha256_vec_array(password, msg)
         wipe_bytes(mut msg)
-        let t = u.clone()
+        let t = u
         let it: u64 = 1
         loop {
             if it >= iterations { break }
-            u = hmac_sha256(password, u)
+            u = hmac_sha256_array(password, u)
             let i: u64 = 0
             loop {
                 if i >= 32 { break }
@@ -251,11 +271,11 @@ pub fn pbkdf2_sha256(password: Vec<u8>, salt: Vec<u8>, iterations: u64, dklen: u
             }
             it = it + 1
         }
-        wipe_bytes(mut u)
+        wipe_array32(mut u)
         for b in t {
             if out.len() < dklen { out.push(b) }
         }
-        wipe_bytes(mut t)
+        wipe_array32(mut t)
         block = block + 1
     }
     .Ok(out)

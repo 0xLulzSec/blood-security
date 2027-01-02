@@ -5,6 +5,19 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+### Changed
+
+- PBKDF2 inner loop no longer allocates a `Vec<u8>` per iteration:
+  chaining values stay in fixed `[u8; 32]` arrays through
+  package-internal array forms of the same canonical
+  `std.crypto.hmac_sha256` in `primitives.blood`, with wiping
+  preserved; `vec_of_32` allocates with capacity 32. Measured
+  2027-01-02 on the dedicated benchmark machine (Blood 0.0.30,
+  preliminary, single machine): PBKDF2-HMAC-SHA256 10k iterations
+  median 2,142,156 -> 1,297,928 ns against the comparator's
+  1,252,029 ns — still a loss at 1.047x, narrowed from 1.740x.
+  Outputs unchanged; test suite 67/67.
+
 ## [0.4.2] - 2027-01-02
 
 ### Changed
